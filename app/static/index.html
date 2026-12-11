@@ -1,0 +1,304 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>NE301 云端管理服务 — 设备工作台</title>
+  <script src="https://cdn.tailwindcss.com?plugins=forms,container-queries"></script>
+  <script id="tailwind-config">/** @type {import('tailwindcss').Config} */
+globalThis.tailwind = globalThis.tailwind || {};
+globalThis.tailwind.config = {
+  darkMode: 'class',
+  theme: {
+    extend: {
+      colors: {
+        'success': '#15803D',
+        'on-success': '#FFFFFF',
+        'success-container': '#DCFCE7',
+        'on-success-container': '#14532D',
+        'warning': '#B45309',
+        'on-warning': '#FFFFFF',
+        'warning-container': '#FEF3C7',
+        'on-warning-container': '#78350F',
+        'info': '#0369A1',
+        'on-info': '#FFFFFF',
+        'info-container': '#E0F2FE',
+        'on-info-container': '#0C4A6E',
+        'light-primary': '#004E9F',
+        'light-on-primary': '#FFFFFF',
+        'light-primary-container': '#0066CC',
+        'light-on-primary-container': '#DFE8FF',
+        'light-secondary': '#006780',
+        'light-on-secondary': '#FFFFFF',
+        'light-secondary-container': '#76DCFF',
+        'light-on-secondary-container': '#006077',
+        'light-tertiary': '#883700',
+        'light-on-tertiary': '#FFFFFF',
+        'light-tertiary-container': '#AF4900',
+        'light-on-tertiary-container': '#FFE3D6',
+        'light-error': '#BA1A1A',
+        'light-on-error': '#FFFFFF',
+        'light-error-container': '#FFDAD6',
+        'light-on-error-container': '#93000A',
+        'light-background': '#F8F9FF',
+        'light-on-background': '#0B1C30',
+        'light-surface': '#F8F9FF',
+        'light-surface-dim': '#CBDBF5',
+        'light-surface-bright': '#F8F9FF',
+        'light-surface-container-lowest': '#FFFFFF',
+        'light-surface-container-low': '#EFF4FF',
+        'light-surface-container': '#E5EEFF',
+        'light-surface-container-high': '#DCE9FF',
+        'light-surface-container-highest': '#D3E4FE',
+        'light-on-surface': '#0B1C30',
+        'light-surface-variant': '#DEE2F1',
+        'light-on-surface-variant': '#414753',
+        'light-outline': '#727784',
+        'light-outline-variant': '#C1C6D5',
+        'light-inverse-surface': '#213145',
+        'light-inverse-on-surface': '#EAF1FF',
+        'light-inverse-primary': '#AAC7FF',
+        'dark-primary': '#AAC7FF',
+        'dark-on-primary': '#002F65',
+        'dark-primary-container': '#0066CC',
+        'dark-on-primary-container': '#DFE8FF',
+        'dark-secondary': '#6CD3F7',
+        'dark-on-secondary': '#003543',
+        'dark-secondary-container': '#269DBE',
+        'dark-on-secondary-container': '#001F29',
+        'dark-tertiary': '#FFB692',
+        'dark-on-tertiary': '#562000',
+        'dark-tertiary-container': '#AF4900',
+        'dark-on-tertiary-container': '#FFE3D6',
+        'dark-error': '#FFB4AB',
+        'dark-on-error': '#690005',
+        'dark-error-container': '#93000A',
+        'dark-on-error-container': '#FFDAD6',
+        'dark-background': '#031427',
+        'dark-on-background': '#D3E4FE',
+        'dark-surface': '#031427',
+        'dark-surface-dim': '#031427',
+        'dark-surface-bright': '#2A3A4F',
+        'dark-surface-container-lowest': '#000F21',
+        'dark-surface-container-low': '#0B1C30',
+        'dark-surface-container': '#102034',
+        'dark-surface-container-high': '#1B2B3F',
+        'dark-surface-container-highest': '#26364A',
+        'dark-on-surface': '#D3E4FE',
+        'dark-surface-variant': '#414753',
+        'dark-on-surface-variant': '#C1C6D5',
+        'dark-outline': '#8B919E',
+        'dark-outline-variant': '#414753',
+        'dark-inverse-surface': '#D3E4FE',
+        'dark-inverse-on-surface': '#213145',
+        'dark-inverse-primary': '#005CBA',
+      },
+      borderRadius: {
+        'xs': '2px',
+        'sm': '4px',
+        'DEFAULT': '4px',
+        'md': '6px',
+        'lg': '8px',
+        'full': '9999px',
+      },
+      spacing: {
+        'gutter-xs': '4px',
+        'gutter-sm': '8px',
+        'gutter-md': '16px',
+        'gutter-lg': '24px',
+        'gutter-xl': '32px',
+        'section': '24px',
+        'page-margin': '24px',
+      },
+      fontFamily: {
+        'display': ['"Archivo"', 'sans-serif'],
+        'headline': ['"Archivo"', 'sans-serif'],
+        'title': ['"Archivo"', 'sans-serif'],
+        'body': ['"Lato"', 'sans-serif'],
+        'label': ['"Lato"', 'sans-serif'],
+        'mono': ['"Spline Sans Mono"', 'monospace'],
+      },
+      fontSize: {
+        'display-lg': ['36px', { lineHeight: '44px', letterSpacing: '-0.5px', fontWeight: '700' }],
+        'display-lg-mobile': ['28px', { lineHeight: '34px', letterSpacing: '-0.25px', fontWeight: '700' }],
+        'headline-lg': ['24px', { lineHeight: '32px', letterSpacing: '-0.25px', fontWeight: '600' }],
+        'headline-md': ['20px', { lineHeight: '28px', letterSpacing: '0px', fontWeight: '600' }],
+        'title-lg': ['18px', { lineHeight: '24px', letterSpacing: '0px', fontWeight: '600' }],
+        'title-md': ['16px', { lineHeight: '22px', letterSpacing: '0px', fontWeight: '700' }],
+        'body-lg': ['15px', { lineHeight: '22px', letterSpacing: '0px', fontWeight: '400' }],
+        'body-md': ['14px', { lineHeight: '20px', letterSpacing: '0px', fontWeight: '400' }],
+        'body-sm': ['12px', { lineHeight: '18px', letterSpacing: '0.1px', fontWeight: '400' }],
+        'label-lg': ['14px', { lineHeight: '20px', letterSpacing: '0.1px', fontWeight: '700' }],
+        'label-md': ['12px', { lineHeight: '16px', letterSpacing: '0.2px', fontWeight: '700' }],
+        'label-sm': ['11px', { lineHeight: '14px', letterSpacing: '0.3px', fontWeight: '700' }],
+        'mono-md': ['13px', { lineHeight: '20px', letterSpacing: '0px', fontWeight: '400' }],
+        'mono-sm': ['11px', { lineHeight: '16px', letterSpacing: '0px', fontWeight: '400' }],
+      },
+      transitionDuration: {
+        'state-change': '100ms',
+        'surface-enter': '200ms',
+        'surface-exit': '150ms',
+      },
+      transitionDelay: {
+        'state-change': '0ms',
+        'surface-enter': '0ms',
+        'surface-exit': '0ms',
+      },
+      transitionTimingFunction: {
+        'state-change': 'ease-out',
+        'surface-enter': 'cubic-bezier(0.2, 0, 0, 1)',
+        'surface-exit': 'cubic-bezier(0.3, 0, 1, 1)',
+      },
+    },
+  },
+};
+if (typeof module !== 'undefined') module.exports = globalThis.tailwind.config;
+</script>
+  <link href="https://fonts.googleapis.com/css2?family=Archivo:wght@600;700&amp;family=Lato:wght@400;700&amp;family=Spline+Sans+Mono:wght@400;500&amp;display=swap" rel="stylesheet">
+  <link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=block" rel="stylesheet">
+  <style>
+    .material-symbols-outlined, .material-symbols-rounded, .material-symbols-sharp, .material-icons {
+      display: inline-block; width: 1em; height: 1em; line-height: 1 !important;
+      box-sizing: content-box; overflow: hidden; white-space: nowrap; direction: ltr; vertical-align: middle;
+      pointer-events: none;
+    }
+    #feedback-banner[data-variant="error"] {
+      border-color: #BA1A1A; background: #FFDAD6; color: #93000A;
+    }
+    #feedback-banner[data-variant="success"] {
+      border-color: #15803D; background: #DCFCE7; color: #14532D;
+    }
+    #feedback-banner[data-variant="info"] {
+      border-color: #0369A1; background: #E0F2FE; color: #0C4A6E;
+    }
+    #feedback-banner[data-variant="warning"] {
+      border-color: #B45309; background: #FEF3C7; color: #78350F;
+    }
+    button[disabled], button[data-busy="1"] {
+      opacity: 0.55;
+      cursor: not-allowed;
+      pointer-events: none;
+    }
+    /* Native select chevron needs extra right pad; long CN labels need width. */
+    select.dispatch-select {
+      min-width: 16rem;
+      max-width: min(22rem, 100%);
+      padding: 0.35rem 2rem 0.35rem 0.5rem;
+      line-height: 1.35;
+      background-position: right 0.5rem center;
+    }
+    [hidden] { display: none !important; }
+  </style>
+</head>
+<body class="bg-light-surface text-light-on-surface font-body min-h-screen flex flex-col">
+
+  <header class="sticky top-0 z-30 h-14 bg-light-surface-container-lowest border-b border-light-outline-variant px-gutter-md lg:px-gutter-lg flex items-center justify-between gap-gutter-md">
+    <div class="flex items-center gap-gutter-md min-w-0">
+      <button id="mobile-drawer-toggle" type="button" aria-label="展开设备列表" class="lg:hidden inline-flex items-center justify-center w-9 h-9 rounded-xs bg-light-surface-container-lowest text-light-on-surface border border-light-outline-variant hover:bg-light-surface-container-low">
+        <span class="material-symbols-outlined text-title-lg" aria-hidden="true">menu</span>
+      </button>
+      <div class="flex items-center gap-gutter-sm min-w-0">
+        <div class="w-7 h-7 rounded-xs bg-light-primary text-light-on-primary flex items-center justify-center shrink-0">
+          <span class="material-symbols-outlined text-title-md" aria-hidden="true">videocam</span>
+        </div>
+        <span class="font-headline text-title-md text-light-on-surface whitespace-nowrap">NE301 云端管理服务</span>
+      </div>
+      <div id="header-mqtt-chip" class="hidden md:flex items-center gap-gutter-sm pl-gutter-md border-l border-light-outline-variant min-w-0">
+        <span id="header-mqtt-dot" class="inline-block w-2 h-2 rounded-full bg-light-error shrink-0" role="status" aria-hidden="true"></span>
+        <span id="header-mqtt-label" class="font-body text-body-sm text-light-on-surface-variant whitespace-nowrap">MQTT …</span>
+        <span id="header-broker" class="font-mono text-mono-sm text-light-on-surface bg-light-surface-container-low px-gutter-sm py-gutter-xs rounded-xs border border-light-outline-variant truncate max-w-[200px]"></span>
+      </div>
+    </div>
+    <div class="flex items-center gap-gutter-sm shrink-0">
+      <div id="header-public-chip" class="hidden xl:flex items-center gap-gutter-xs px-gutter-sm py-gutter-xs rounded-xs bg-light-surface-container-low border border-light-outline-variant max-w-md min-w-0" title="设备固件 OTA 下载必须能够访问该公网/局域网地址">
+        <span class="material-symbols-outlined text-body-md text-light-secondary shrink-0" aria-hidden="true">link</span>
+        <span class="font-label text-label-sm text-light-on-surface-variant shrink-0">PUBLIC_BASE_URL:</span>
+        <span id="header-public-url" class="font-mono text-mono-sm text-light-on-surface tabular-nums truncate"></span>
+      </div>
+      <button type="button" id="btn-add-device" class="inline-flex items-center justify-center gap-gutter-sm h-9 px-gutter-md rounded-xs bg-light-primary text-light-on-primary border border-light-primary hover:bg-light-primary-container transition-colors duration-state-change">
+        <span class="material-symbols-outlined text-title-md" aria-hidden="true">add</span>
+        <span class="font-label text-label-lg whitespace-nowrap">添加设备</span>
+      </button>
+      <button type="button" id="btn-settings" aria-label="系统与 Broker 设置" class="inline-flex items-center justify-center w-9 h-9 rounded-xs bg-light-surface-container-lowest text-light-on-surface-variant border border-light-outline-variant hover:bg-light-surface-container-low hover:text-light-on-surface transition-colors duration-state-change">
+        <span class="material-symbols-outlined text-title-lg" aria-hidden="true">settings</span>
+      </button>
+    </div>
+  </header>
+
+  <div class="flex-1 flex min-h-0 relative">
+    <div id="drawer-backdrop" class="hidden fixed inset-0 z-30 bg-light-inverse-surface/40 lg:hidden" aria-hidden="true"></div>
+
+    <aside id="device-sidebar" aria-label="设备列表导航" class="hidden lg:flex lg:static fixed inset-y-0 left-0 z-40 w-72 shrink-0 bg-light-surface-container-low border-r border-light-outline-variant flex-col min-h-0 max-h-full">
+      <div class="p-gutter-md border-b border-light-outline-variant flex flex-col gap-gutter-sm bg-light-surface-container-lowest shrink-0">
+        <div class="flex items-center justify-between">
+          <h2 class="font-headline text-title-md text-light-on-surface">设备列表</h2>
+          <span id="device-list-count" class="font-mono text-mono-sm text-light-on-surface-variant tabular-nums">0 台设备</span>
+        </div>
+        <div class="relative">
+          <span class="material-symbols-outlined text-title-md text-light-on-surface-variant absolute left-2.5 top-2" aria-hidden="true">search</span>
+          <input id="device-search" type="search" placeholder="按名称或 MAC 后 6 位筛选…" class="w-full pl-8 pr-gutter-sm py-1.5 rounded-xs bg-light-surface border border-light-outline-variant text-body-sm text-light-on-surface placeholder:text-light-on-surface-variant focus:border-light-primary focus:ring-0">
+        </div>
+        <div id="device-filter-chips" class="flex items-center gap-gutter-xs flex-wrap" role="group" aria-label="按在线状态筛选"></div>
+      </div>
+      <div id="device-list-container" class="p-gutter-sm flex flex-col gap-gutter-sm overflow-y-auto flex-1 min-h-0"></div>
+    </aside>
+
+    <main id="workspace-main" class="flex-1 min-w-0 min-h-0 overflow-y-auto p-gutter-md lg:p-gutter-lg">
+      <div id="empty-workspace" class="max-w-lg mx-auto mt-16 p-gutter-lg rounded-sm border border-dashed border-light-outline-variant bg-light-surface-container-lowest text-center">
+        <span class="material-symbols-outlined text-headline-lg text-light-on-surface-variant" aria-hidden="true">devices</span>
+        <p class="font-headline text-title-lg text-light-on-surface mt-gutter-md">尚未选择设备</p>
+        <p class="font-body text-body-sm text-light-on-surface-variant mt-gutter-xs">从左侧列表选择设备，或点击顶栏「添加设备」注册新终端。</p>
+      </div>
+      <div id="device-workspace" class="hidden max-w-7xl mx-auto flex flex-col gap-gutter-lg">
+        <section id="workspace-device-header" class="bg-light-surface-container-lowest border border-light-outline-variant rounded-sm p-gutter-md lg:p-gutter-lg flex flex-col gap-gutter-md"></section>
+        <div id="workspace-tab-panels"></div>
+      </div>
+    </main>
+  </div>
+
+  <div id="modal-device" class="hidden fixed inset-0 z-50 flex items-center justify-center p-gutter-md bg-light-inverse-surface/40" role="dialog" aria-modal="true" aria-labelledby="modal-device-title">
+    <div class="w-full max-w-lg max-h-[90vh] overflow-y-auto bg-light-surface-container-lowest border border-light-outline-variant rounded-sm p-gutter-lg flex flex-col gap-gutter-md">
+      <header class="flex items-start justify-between gap-gutter-md">
+        <h2 id="modal-device-title" class="font-headline text-title-lg text-light-on-surface">添加设备</h2>
+        <button type="button" data-modal-close="modal-device" class="inline-flex items-center justify-center w-9 h-9 rounded-xs border border-light-outline-variant text-light-on-surface-variant hover:bg-light-surface-container-low" aria-label="关闭">
+          <span class="material-symbols-outlined">close</span>
+        </button>
+      </header>
+      <form id="modal-device-form" class="flex flex-col gap-gutter-sm"></form>
+      <footer id="modal-device-footer" class="flex flex-wrap items-center justify-between gap-gutter-sm pt-gutter-sm border-t border-light-outline-variant"></footer>
+    </div>
+  </div>
+
+  <div id="modal-settings" class="hidden fixed inset-0 z-50 flex items-center justify-center p-gutter-md bg-light-inverse-surface/40" role="dialog" aria-modal="true" aria-labelledby="modal-settings-title">
+    <div class="w-full max-w-lg max-h-[90vh] overflow-y-auto bg-light-surface-container-lowest border border-light-outline-variant rounded-sm p-gutter-lg flex flex-col gap-gutter-md">
+      <header class="flex items-start justify-between gap-gutter-md">
+        <h2 id="modal-settings-title" class="font-headline text-title-lg text-light-on-surface">系统与 Broker 设置</h2>
+        <button type="button" data-modal-close="modal-settings" class="inline-flex items-center justify-center w-9 h-9 rounded-xs border border-light-outline-variant text-light-on-surface-variant hover:bg-light-surface-container-low" aria-label="关闭">
+          <span class="material-symbols-outlined">close</span>
+        </button>
+      </header>
+      <div id="modal-settings-body" class="flex flex-col gap-gutter-md"></div>
+      <footer id="modal-settings-footer" class="flex justify-end gap-gutter-sm pt-gutter-sm border-t border-light-outline-variant"></footer>
+    </div>
+  </div>
+
+  <div id="modal-image" class="hidden fixed inset-0 z-50 flex items-center justify-center p-gutter-md bg-light-inverse-surface/40" role="dialog" aria-modal="true">
+    <div class="w-full max-w-5xl max-h-[90vh] overflow-y-auto bg-light-surface-container-lowest border border-light-outline-variant rounded-sm p-gutter-md flex flex-col gap-gutter-md">
+      <header class="flex flex-wrap items-center justify-between gap-gutter-sm">
+        <p id="modal-image-caption" class="font-body text-body-sm text-light-on-surface-variant"></p>
+        <div class="flex items-center gap-gutter-sm">
+          <button type="button" id="modal-image-redraw" class="inline-flex items-center gap-gutter-xs px-gutter-md py-gutter-xs rounded-xs border border-light-outline-variant bg-light-surface-container-low text-light-on-surface font-label text-label-md hover:bg-light-surface-container">重新绘制 AI 框</button>
+          <button type="button" data-modal-close="modal-image" class="inline-flex items-center justify-center w-9 h-9 rounded-xs border border-light-outline-variant text-light-on-surface-variant hover:bg-light-surface-container-low" aria-label="关闭">
+            <span class="material-symbols-outlined">close</span>
+          </button>
+        </div>
+      </header>
+      <img id="modal-image-preview" alt="图片预览" class="w-full max-h-[70vh] object-contain bg-light-surface-container border border-light-outline-variant rounded-xs">
+    </div>
+  </div>
+
+  <div id="feedback-banner" class="fixed top-16 left-1/2 -translate-x-1/2 z-[60] w-[min(40rem,calc(100vw-2rem))] hidden" data-variant="success" role="status" aria-live="polite"></div>
+
+  <script src="/static/app.js" defer></script>
+</body>
+</html>
