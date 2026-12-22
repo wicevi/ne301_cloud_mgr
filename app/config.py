@@ -29,6 +29,8 @@ class Settings(BaseSettings):
 
     # Minutes without uplink before passive/unknown device is marked offline
     offline_timeout_min: int = 10
+    # Default per-device image archive quota in MB (FIFO evicts oldest images)
+    default_device_storage_mb: int = 100
 
     # CT-Remote/1 presence tracking mode: auto | birth_lwt | emqx_sys | passive
     presence_mode: str = "auto"

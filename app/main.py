@@ -4,15 +4,22 @@ import asyncio
 import hashlib
 import json
 import logging
+import os
+import re
 import secrets
 import shutil
 import struct
+import tempfile
 import time
+import uuid
+import zipfile
 from contextlib import asynccontextmanager
+from datetime import datetime
 from pathlib import Path
 from typing import Any, Optional
 
 from fastapi import (
+    BackgroundTasks,
     Depends,
     FastAPI,
     File,
@@ -31,6 +38,11 @@ from .config import settings
 from .db import Database
 from .image_store import draw_ai_overlay
 from .mqtt_bridge import MqttBridge, RetainOverwriteNeeded, VALID_DISPATCH_MODES
+from .quick_modes import (
+    QUICK_MODE_TEMPLATES,
+    enrich_device_dict,
+    normalize_quick_modes,
+)
 
 logging.basicConfig(
     level=logging.INFO,
@@ -42,6 +54,9 @@ db: Database
 bridge: MqttBridge
 _sse_queues: list[asyncio.Queue] = []
 _sse_loop: Optional[asyncio.AbstractEventLoop] = None
+_export_sem = asyncio.Semaphore(2)
+_MAX_EXPORT_BYTES = 512 * 1024 * 1024  # 512 MB cap per ZIP export
+_MAX_FIRMWARE_BYTES = 128 * 1024 * 1024  # 128 MB cap per firmware upload
 security = HTTPBasic(auto_error=False)
 
 
@@ -110,6 +125,14 @@ async def lifespan(app: FastAPI):
     saved_sys = db.get_setting("emqx_sys_enable")
     if saved_sys is not None:
         settings.emqx_sys_enable = saved_sys in ("1", "true", "True")
+    saved_storage_mb = db.get_setting("default_device_storage_mb")
+    if saved_storage_mb is not None:
+        try:
+            sm = int(saved_storage_mb)
+            if 1 <= sm <= 102400:
+                settings.default_device_storage_mb = sm
+        except ValueError:
+            pass
     bridge = MqttBridge(settings, db, on_event=_broadcast_event, draw_ai_default=True)
     _sse_loop = asyncio.get_running_loop()
     bridge.start()
@@ -118,8 +141,38 @@ async def lifespan(app: FastAPI):
         if bridge.connected:
             break
         await asyncio.sleep(0.1)
+
+    async def _presence_sweeper() -> None:
+        while True:
+            await asyncio.sleep(5.0)
+            try:
+                changed = await asyncio.to_thread(
+                    db.mark_offline_stale, float(settings.offline_timeout_min) * 60.0
+                )
+                for item in changed:
+                    summary = f"{item['name']} {item['presence_state']} (auto)"
+                    _broadcast_event(
+                        {
+                            "kind": "presence",
+                            "device_id": item["id"],
+                            "summary": summary,
+                            "payload": item,
+                            "ts": time.time(),
+                        }
+                    )
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                log.exception("presence sweeper failed")
+
+    sweeper_task = asyncio.create_task(_presence_sweeper())
     log.info("NE301 cloud mgr ready  public=%s", settings.public_base_url)
     yield
+    sweeper_task.cancel()
+    try:
+        await sweeper_task
+    except asyncio.CancelledError:
+        pass
     bridge.stop()
     db.close()
 
@@ -163,6 +216,8 @@ class DeviceCreate(BaseModel):
     qos: int = 1
     dispatch_mode: str = "auto"  # auto | immediate | retain | queue_retain | after_image
     notes: str = ""
+    quick_modes: Optional[list[dict[str, Any]]] = None
+    storage_limit_mb: Optional[int] = None
 
 
 class DeviceUpdate(BaseModel):
@@ -175,6 +230,8 @@ class DeviceUpdate(BaseModel):
     qos: Optional[int] = None
     dispatch_mode: Optional[str] = None
     notes: Optional[str] = None
+    quick_modes: Optional[list[dict[str, Any]]] = None
+    storage_limit_mb: Optional[int] = None
 
 
 class CommandRequest(BaseModel):
@@ -263,6 +320,7 @@ async def health():
         "mqtt_port": settings.mqtt_port,
         "public_base_url": settings.public_base_url,
         "offline_timeout_min": settings.offline_timeout_min,
+        "default_device_storage_mb": settings.default_device_storage_mb,
         "presence_mode": settings.presence_mode,
         "emqx_sys_enable": settings.emqx_sys_enable,
     }
@@ -270,6 +328,7 @@ async def health():
 
 class SettingsUpdate(BaseModel):
     offline_timeout_min: Optional[int] = None
+    default_device_storage_mb: Optional[int] = None
     presence_mode: Optional[str] = None
     emqx_sys_enable: Optional[bool] = None
 
@@ -281,12 +340,42 @@ def _settings_payload() -> dict[str, Any]:
         "mqtt_username": settings.mqtt_username,
         "public_base_url": settings.public_base_url,
         "offline_timeout_min": settings.offline_timeout_min,
+        "default_device_storage_mb": settings.default_device_storage_mb,
         "presence_mode": settings.presence_mode,
         "emqx_sys_enable": settings.emqx_sys_enable,
         "mqtt_connected": bridge.connected if bridge else False,
         "broker_readonly": True,
         "public_base_url_readonly": True,
     }
+
+
+def _enrich_device(
+    device_row: dict[str, Any],
+    stats_map: Optional[dict[str, dict[str, int]]] = None,
+    all_fw: Optional[list[dict[str, Any]]] = None,
+) -> dict[str, Any]:
+    out = enrich_device_dict(device_row)
+    did = device_row["id"]
+    if stats_map is not None:
+        stats = stats_map.get(did) or {"image_count": 0, "used_bytes": 0}
+    else:
+        stats = db.get_device_storage_stats(did)
+    eff_limit = int(
+        device_row.get("storage_limit_mb")
+        or settings.default_device_storage_mb
+        or 100
+    )
+    fw_rows = all_fw if all_fw is not None else db.list_firmware()
+    owned_fw = [f for f in fw_rows if f.get("device_id") == did]
+    unowned_fw = [f for f in fw_rows if not f.get("device_id")]
+    out["storage_used_bytes"] = stats["used_bytes"]
+    out["storage_image_count"] = stats["image_count"]
+    out["effective_storage_limit_mb"] = eff_limit
+    out["owned_firmware_count"] = len(owned_fw)
+    out["owned_firmware_bytes"] = sum(int(f.get("size_bytes") or 0) for f in owned_fw)
+    out["shared_firmware_count"] = len(unowned_fw)
+    out["shared_firmware_bytes"] = sum(int(f.get("size_bytes") or 0) for f in unowned_fw)
+    return out
 
 
 @app.get("/api/settings")
@@ -302,6 +391,25 @@ async def put_settings(body: SettingsUpdate, _: Any = Depends(require_auth)):
             raise HTTPException(400, "offline_timeout_min must be 1..1440")
         settings.offline_timeout_min = int(body.offline_timeout_min)
         db.set_setting("offline_timeout_min", str(settings.offline_timeout_min))
+    if body.default_device_storage_mb is not None:
+        if body.default_device_storage_mb < 1 or body.default_device_storage_mb > 102400:
+            raise HTTPException(400, "default_device_storage_mb must be 1..102400")
+        settings.default_device_storage_mb = int(body.default_device_storage_mb)
+        db.set_setting("default_device_storage_mb", str(settings.default_device_storage_mb))
+
+        def _sweep_default_quotas() -> list[tuple[dict[str, Any], dict[str, int]]]:
+            out_ev: list[tuple[dict[str, Any], dict[str, int]]] = []
+            for dev in db.list_devices():
+                if dev.get("storage_limit_mb") is None:
+                    qres = db.enforce_device_storage_quota(dev["id"], settings.default_device_storage_mb)
+                    if qres.get("evicted", 0) > 0:
+                        out_ev.append((dev, qres))
+            return out_ev
+
+        for dev, qres in await asyncio.to_thread(_sweep_default_quotas):
+            ev_sum = f"{dev['name']} 调整全局配额至 {settings.default_device_storage_mb} MB，已清理 {qres['evicted']} 张最旧抓拍"
+            db.add_event("storage", ev_sum, device_id=dev["id"], payload=qres)
+            _broadcast_event({"kind": "storage", "summary": ev_sum, "device_id": dev["id"], "ts": time.time()})
     if body.presence_mode is not None:
         if body.presence_mode not in ("auto", "birth_lwt", "emqx_sys", "passive"):
             raise HTTPException(400, "presence_mode must be auto|birth_lwt|emqx_sys|passive")
@@ -314,7 +422,17 @@ async def put_settings(body: SettingsUpdate, _: Any = Depends(require_auth)):
         resub = True
     if resub and bridge:
         bridge.refresh_subscriptions()
+    changed = [k for k, v in body.model_dump(exclude_unset=True).items() if v is not None]
+    if changed:
+        summary = f"updated settings ({', '.join(changed)})"
+        db.add_event("settings", summary, device_id=None, payload=body.model_dump(exclude_unset=True))
+        _broadcast_event({"kind": "settings", "summary": summary, "device_id": None, "ts": time.time()})
     return _settings_payload()
+
+
+@app.get("/api/quick-mode-templates")
+async def list_quick_mode_templates(_: Any = Depends(require_auth)):
+    return {"templates": QUICK_MODE_TEMPLATES}
 
 
 @app.get("/api/events/stream")
@@ -339,8 +457,27 @@ async def events_stream(_: Any = Depends(require_auth)):
 
 
 @app.get("/api/events")
-async def list_events(limit: int = 100, _: Any = Depends(require_auth)):
-    return {"items": db.list_events(limit=limit)}
+async def list_events(
+    device_id: Optional[str] = None,
+    include_global: bool = True,
+    kind: Optional[str] = None,
+    q: Optional[str] = None,
+    since: Optional[float] = None,
+    until: Optional[float] = None,
+    limit: int = 20,
+    offset: int = 0,
+    _: Any = Depends(require_auth),
+):
+    return db.query_events(
+        device_id=device_id,
+        include_global=include_global,
+        kind=kind,
+        q=q,
+        since=since,
+        until=until,
+        limit=limit,
+        offset=offset,
+    )
 
 
 # ==================== devices ====================
@@ -348,8 +485,13 @@ async def list_events(limit: int = 100, _: Any = Depends(require_auth)):
 
 @app.get("/api/devices")
 async def list_devices(_: Any = Depends(require_auth)):
-    db.mark_offline_stale(float(settings.offline_timeout_min) * 60.0)
-    return {"items": db.list_devices(), "mqtt_connected": bridge.connected}
+    devices = db.list_devices()
+    stats_map = db.get_all_devices_storage_stats()
+    all_fw = db.list_firmware()
+    return {
+        "items": [_enrich_device(d, stats_map=stats_map, all_fw=all_fw) for d in devices],
+        "mqtt_connected": bridge.connected,
+    }
 
 
 @app.post("/api/devices")
@@ -358,6 +500,12 @@ async def create_device(body: DeviceCreate, _: Any = Depends(require_auth)):
         raise HTTPException(400, f"invalid dispatch_mode: {body.dispatch_mode}")
     if body.qos < 0 or body.qos > 2:
         raise HTTPException(400, "qos must be 0, 1, or 2")
+    qm_json: Optional[str] = None
+    if body.quick_modes is not None:
+        try:
+            qm_json = json.dumps(normalize_quick_modes(body.quick_modes), ensure_ascii=False)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
     try:
         row = db.create_device(
             name=body.name,
@@ -370,21 +518,24 @@ async def create_device(body: DeviceCreate, _: Any = Depends(require_auth)):
             qos=body.qos,
             dispatch_mode=body.dispatch_mode,
             notes=body.notes,
+            quick_modes_json=qm_json,
+            storage_limit_mb=body.storage_limit_mb,
         )
     except Exception as exc:
         raise HTTPException(400, str(exc)) from exc
     bridge.refresh_subscriptions()
-    db.add_event("device", f"added device {row['name']}", device_id=row["id"])
-    return row
+    summary = f"added device {row['name']}"
+    db.add_event("device", summary, device_id=row["id"])
+    _broadcast_event({"kind": "device", "summary": summary, "device_id": row["id"], "ts": time.time()})
+    return _enrich_device(row)
 
 
 @app.get("/api/devices/{device_id}")
 async def get_device(device_id: str, _: Any = Depends(require_auth)):
-    db.mark_offline_stale(float(settings.offline_timeout_min) * 60.0)
     row = db.get_device(device_id)
     if not row:
         raise HTTPException(404, "device not found")
-    return row
+    return _enrich_device(row)
 
 
 @app.patch("/api/devices/{device_id}")
@@ -396,33 +547,123 @@ async def patch_device(device_id: str, body: DeviceUpdate, _: Any = Depends(requ
     if "qos" in updates and updates["qos"] is not None:
         if updates["qos"] < 0 or updates["qos"] > 2:
             raise HTTPException(400, "qos must be 0, 1, or 2")
+    if "quick_modes" in updates:
+        raw_qm = updates.pop("quick_modes")
+        if raw_qm is None:
+            updates["quick_modes_json"] = None
+        else:
+            try:
+                updates["quick_modes_json"] = json.dumps(
+                    normalize_quick_modes(raw_qm), ensure_ascii=False
+                )
+            except ValueError as exc:
+                raise HTTPException(400, str(exc)) from exc
     try:
         row = db.update_device(device_id, **updates)
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from exc
     if not row:
         raise HTTPException(404, "device not found")
+    if "storage_limit_mb" in body.model_dump(exclude_unset=True):
+        eff_limit = int(row.get("storage_limit_mb") or settings.default_device_storage_mb or 100)
+        qres = await asyncio.to_thread(db.enforce_device_storage_quota, device_id, eff_limit)
+        if qres.get("evicted", 0) > 0:
+            ev_sum = f"{row['name']} 调整存储上限至 {eff_limit} MB，已自动清理 {qres['evicted']} 张最旧抓拍"
+            db.add_event("storage", ev_sum, device_id=row["id"], payload=qres)
+            _broadcast_event({"kind": "storage", "summary": ev_sum, "device_id": row["id"], "ts": time.time()})
     bridge.refresh_subscriptions()
-    return row
+    changed_keys = [k for k in body.model_dump(exclude_unset=True).keys()]
+    if changed_keys:
+        summary = f"updated device {row['name']} ({', '.join(changed_keys)})"
+        db.add_event("device", summary, device_id=row["id"])
+        _broadcast_event({"kind": "device", "summary": summary, "device_id": row["id"], "ts": time.time()})
+    return _enrich_device(row)
 
 
 @app.delete("/api/devices/{device_id}")
-async def delete_device(device_id: str, _: Any = Depends(require_auth)):
+async def delete_device(
+    device_id: str,
+    delete_firmware: bool = Query(True),
+    include_shared_firmware: bool = Query(False),
+    _: Any = Depends(require_auth),
+):
+    existing = db.get_device(device_id)
+    if not existing:
+        raise HTTPException(404, "device not found")
+    img_stats = db.get_device_storage_stats(device_id)
+    other_devices_count = sum(1 for d in db.list_devices() if d["id"] != device_id)
+    deleted_fw_count = 0
+    skipped_fw_count = 0
+    if delete_firmware:
+        fw_to_remove = db.list_firmware_for_device(
+            device_id,
+            include_unowned=(include_shared_firmware or other_devices_count == 0),
+        )
+        for fw in fw_to_remove:
+            if other_devices_count > 0 and db.has_active_ota_referencing_firmware(
+                fw["id"], exclude_device_id=device_id
+            ):
+                skipped_fw_count += 1
+                continue
+            fw_path = settings.firmware_dir / fw["filename"]
+            if fw_path.is_file():
+                try:
+                    fw_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+            db.delete_firmware(fw["id"])
+            deleted_fw_count += 1
+    bridge.cleanup_deleted_device(existing)
+    db.delete_device_events(device_id)
     if not db.delete_device(device_id):
         raise HTTPException(404, "device not found")
     bridge.refresh_subscriptions()
     device_img_dir = settings.images_dir / device_id
     if device_img_dir.is_dir():
-        shutil.rmtree(device_img_dir, ignore_errors=True)
-    return {"ok": True}
+        await asyncio.to_thread(shutil.rmtree, device_img_dir, True)
+    dname = existing["name"]
+    summary = (
+        f"deleted device {dname} "
+        f"(photos={img_stats['image_count']}, firmware={deleted_fw_count})"
+    )
+    db.add_event("device", summary, device_id=None)
+    _broadcast_event({"kind": "device", "summary": summary, "device_id": None, "ts": time.time()})
+    return {
+        "ok": True,
+        "deleted_images": img_stats["image_count"],
+        "deleted_image_bytes": img_stats["used_bytes"],
+        "deleted_firmware": deleted_fw_count,
+        "skipped_firmware": skipped_fw_count,
+    }
 
 
 # ==================== commands ====================
 
 
 @app.get("/api/devices/{device_id}/commands")
-async def list_commands(device_id: str, limit: int = 50, _: Any = Depends(require_auth)):
-    return {"items": db.list_commands(device_id=device_id, limit=limit)}
+async def list_commands(
+    device_id: str,
+    limit: int = 20,
+    offset: int = 0,
+    cmd: Optional[str] = None,
+    status: Optional[str] = None,
+    dispatch_mode: Optional[str] = None,
+    q: Optional[str] = None,
+    since: Optional[float] = None,
+    until: Optional[float] = None,
+    _: Any = Depends(require_auth),
+):
+    return db.query_commands(
+        device_id=device_id,
+        limit=limit,
+        offset=offset,
+        cmd=cmd,
+        status=status,
+        dispatch_mode=dispatch_mode,
+        q=q,
+        since=since,
+        until=until,
+    )
 
 
 @app.post("/api/devices/{device_id}/commands")
@@ -581,14 +822,196 @@ async def ota_device(device_id: str, body: OtaRequest, _: Any = Depends(require_
 # ==================== images ====================
 
 
+def _safe_unlink(path_str: str) -> None:
+    try:
+        if path_str and os.path.exists(path_str):
+            os.unlink(path_str)
+    except OSError:
+        pass
+
+
+def _build_images_zip_sync(
+    dev: dict[str, Any],
+    rows: list[dict[str, Any]],
+    include_annotated: bool,
+) -> tuple[str, int]:
+    fd, tmp_zip = tempfile.mkstemp(prefix="ne301_imgs_", suffix=".zip")
+    os.close(fd)
+    manifest: list[dict[str, Any]] = []
+    used_names: set[str] = set()
+    written_bytes = 0
+    try:
+        with zipfile.ZipFile(tmp_zip, "w", compression=zipfile.ZIP_STORED) as zf:
+            for row in rows:
+                src = Path(str(row.get("path") or ""))
+                try:
+                    if not src.is_file():
+                        continue
+                    src_size = src.stat().st_size
+                except OSError:
+                    continue
+                if written_bytes + src_size > _MAX_EXPORT_BYTES:
+                    break
+
+                raw_ts = float(row.get("created_at") or 0)
+                if raw_ts > 1e11:
+                    raw_ts /= 1000.0
+                if raw_ts <= 0 or raw_ts > 4e9:
+                    raw_ts = time.time()
+                try:
+                    ts_str = datetime.fromtimestamp(raw_ts).strftime("%Y%m%d_%H%M%S")
+                except (OSError, ValueError, OverflowError):
+                    ts_str = datetime.now().strftime("%Y%m%d_%H%M%S")
+
+                trig = re.sub(r"[^a-zA-Z0-9_-]+", "", str(row.get("trigger_type") or "img")) or "img"
+                raw_ext = (src.suffix.lstrip(".").lower() or ("png" if str(row.get("format") or "").lower() == "png" else "jpg"))
+                stem = f"{ts_str}_{trig}_{row['id'][:8]}"
+                name = stem
+                idx = 1
+                while name in used_names:
+                    idx += 1
+                    name = f"{stem}_{idx}"
+                used_names.add(name)
+
+                raw_arc = f"images/{name}.{raw_ext}"
+                try:
+                    zf.write(src, arcname=raw_arc)
+                    written_bytes += src_size
+                except OSError:
+                    continue
+
+                ann_arc = None
+                if include_annotated and row.get("annotated_path"):
+                    ap = Path(str(row["annotated_path"]))
+                    try:
+                        if ap.is_file():
+                            ann_size = ap.stat().st_size
+                            if written_bytes + ann_size <= _MAX_EXPORT_BYTES:
+                                ann_ext = ap.suffix.lstrip(".").lower() or "jpg"
+                                ann_arc = f"annotated/{name}_ai.{ann_ext}"
+                                zf.write(ap, arcname=ann_arc)
+                                written_bytes += ann_size
+                    except OSError:
+                        ann_arc = None
+
+                meta_obj = None
+                ai_obj = None
+                try:
+                    meta_obj = json.loads(row["metadata_json"]) if row.get("metadata_json") else None
+                except Exception:
+                    pass
+                try:
+                    ai_obj = json.loads(row["ai_json"]) if row.get("ai_json") else None
+                except Exception:
+                    pass
+                manifest.append(
+                    {
+                        "id": row["id"],
+                        "image_id": row.get("image_id"),
+                        "file": raw_arc,
+                        "annotated_file": ann_arc,
+                        "captured_at": raw_ts,
+                        "trigger_type": row.get("trigger_type"),
+                        "width": row.get("width"),
+                        "height": row.get("height"),
+                        "size_bytes": row.get("size_bytes"),
+                        "detection_count": row.get("detection_count") or 0,
+                        "metadata": meta_obj,
+                        "ai_result": ai_obj,
+                    }
+                )
+            zf.writestr(
+                "manifest.json",
+                json.dumps(
+                    {
+                        "device": {
+                            "id": dev["id"],
+                            "name": dev["name"],
+                            "mac_suffix": dev.get("mac_suffix"),
+                            "model": dev.get("model"),
+                        },
+                        "exported_at": time.time(),
+                        "count": len(manifest),
+                        "truncated_by_size_cap": len(manifest) < len(rows),
+                        "items": manifest,
+                    },
+                    ensure_ascii=False,
+                    indent=2,
+                ),
+                compress_type=zipfile.ZIP_DEFLATED,
+            )
+    except Exception:
+        _safe_unlink(tmp_zip)
+        raise
+    return tmp_zip, len(manifest)
+
+
+@app.get("/api/devices/{device_id}/images/export")
+async def export_device_images(
+    device_id: str,
+    background_tasks: BackgroundTasks,
+    trigger_type: Optional[str] = None,
+    has_ai: Optional[bool] = None,
+    since: Optional[float] = None,
+    until: Optional[float] = None,
+    include_annotated: bool = Query(True),
+    _: Any = Depends(require_auth),
+):
+    dev = db.get_device(device_id)
+    if not dev:
+        raise HTTPException(404, "device not found")
+    rows = db.list_images_for_export(
+        device_id=device_id,
+        trigger_type=trigger_type,
+        has_ai=has_ai,
+        since=since,
+        until=until,
+    )
+    if not rows:
+        raise HTTPException(404, "no matching images to export")
+
+    async with _export_sem:
+        tmp_zip, count = await asyncio.to_thread(
+            _build_images_zip_sync, dev, rows, include_annotated
+        )
+
+    if count == 0:
+        _safe_unlink(tmp_zip)
+        raise HTTPException(404, "no readable image files on disk")
+
+    safe_dev = (
+        re.sub(r"[^a-zA-Z0-9._-]+", "_", str(dev.get("name") or "")).strip("._")
+        or str(dev.get("mac_suffix") or dev["id"][:8])
+    )
+    dl_name = f"{safe_dev}_images_{datetime.now().strftime('%Y%m%d_%H%M%S')}.zip"
+    background_tasks.add_task(_safe_unlink, tmp_zip)
+    return FileResponse(
+        tmp_zip,
+        filename=dl_name,
+        media_type="application/zip",
+    )
+
+
 @app.get("/api/images")
 async def list_images(
     device_id: Optional[str] = None,
-    limit: int = 40,
+    limit: int = 24,
     offset: int = 0,
+    trigger_type: Optional[str] = None,
+    has_ai: Optional[bool] = None,
+    since: Optional[float] = None,
+    until: Optional[float] = None,
     _: Any = Depends(require_auth),
 ):
-    return {"items": db.list_images(device_id=device_id, limit=limit, offset=offset)}
+    return db.query_images(
+        device_id=device_id,
+        limit=limit,
+        offset=offset,
+        trigger_type=trigger_type,
+        has_ai=has_ai,
+        since=since,
+        until=until,
+    )
 
 
 @app.get("/api/images/{image_pk}")
@@ -631,11 +1054,14 @@ async def redraw_image(image_pk: str, _: Any = Depends(require_auth)):
         _, count = draw_ai_overlay(src.read_bytes(), ai, out)
     except Exception as exc:
         raise HTTPException(500, str(exc)) from exc
-    db.execute(
-        "UPDATE images SET annotated_path = ?, detection_count = ?, has_ai = 1 WHERE id = ?",
-        (str(out), count, image_pk),
-    )
-    return db.get_image(image_pk)
+    updated = db.update_image_annotated(image_pk, str(out), count)
+    dev = db.get_device(row["device_id"])
+    if dev:
+        eff_limit = int(dev.get("storage_limit_mb") or settings.default_device_storage_mb or 100)
+        await asyncio.to_thread(
+            db.enforce_device_storage_quota, dev["id"], eff_limit, image_pk
+        )
+    return updated
 
 
 # ==================== firmware ====================
@@ -652,11 +1078,13 @@ async def upload_firmware(
     firmware_type: str = Form("app"),
     version: str = Form(""),
     notes: str = Form(""),
+    device_id: str = Form(""),
     _: Any = Depends(require_auth),
 ):
-    safe_name = Path(file.filename or "firmware.bin").name
+    raw_name = Path(file.filename or "firmware.bin").name
+    safe_name = re.sub(r"[^a-zA-Z0-9._-]+", "_", raw_name).strip("._")[:100] or "firmware.bin"
     ts = int(time.time())
-    stored = f"{ts}_{safe_name}"
+    stored = f"{ts}_{uuid.uuid4().hex[:8]}_{safe_name}"
     dest = settings.firmware_dir / stored
 
     hasher = hashlib.sha256()
@@ -668,9 +1096,11 @@ async def upload_firmware(
                 chunk = await file.read(65536)
                 if not chunk:
                     break
+                total_bytes += len(chunk)
+                if total_bytes > _MAX_FIRMWARE_BYTES:
+                    raise HTTPException(413, "firmware exceeds 128 MB limit")
                 fh.write(chunk)
                 hasher.update(chunk)
-                total_bytes += len(chunk)
                 if len(header_buf) < 1024:
                     need = 1024 - len(header_buf)
                     header_buf.extend(chunk[:need])
@@ -688,6 +1118,7 @@ async def upload_firmware(
 
     row = db.add_firmware(
         {
+            "device_id": device_id.strip() or None,
             "filename": stored,
             "firmware_type": resolved_type,
             "version": resolved_ver or None,
@@ -696,18 +1127,33 @@ async def upload_firmware(
             "notes": notes,
         }
     )
+    summary = f"uploaded firmware {resolved_type} {resolved_ver or safe_name} ({total_bytes} B)"
+    db.add_event("firmware", summary, device_id=None, payload={"firmware_id": row["id"]})
+    _broadcast_event({"kind": "firmware", "summary": summary, "device_id": None, "ts": time.time()})
     return row
 
 
 @app.delete("/api/firmware/{fw_id}")
-async def delete_firmware(fw_id: str, _: Any = Depends(require_auth)):
+async def delete_firmware(
+    fw_id: str,
+    force: bool = Query(False),
+    _: Any = Depends(require_auth),
+):
     row = db.get_firmware(fw_id)
     if not row:
         raise HTTPException(404, "not found")
+    if not force and db.has_active_ota_referencing_firmware(fw_id):
+        raise HTTPException(
+            409,
+            "该固件包正在被进行中或排队中的 OTA 任务引用，请先取消对应 OTA 指令后再删除",
+        )
     path = settings.firmware_dir / row["filename"]
     if path.is_file():
         path.unlink(missing_ok=True)
     db.delete_firmware(fw_id)
+    summary = f"deleted firmware {row.get('firmware_type') or ''} {row.get('version') or row.get('filename') or fw_id}"
+    db.add_event("firmware", summary, device_id=None)
+    _broadcast_event({"kind": "firmware", "summary": summary, "device_id": None, "ts": time.time()})
     return {"ok": True}
 
 

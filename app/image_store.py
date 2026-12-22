@@ -6,6 +6,7 @@ import logging
 import re
 import threading
 import time
+import uuid
 from io import BytesIO
 from pathlib import Path
 from typing import Any, Optional
@@ -140,6 +141,8 @@ def save_image_payload(
     # Device RTC capture time (not cloud receive time).
     try:
         ts = float(meta.get("timestamp") or 0)
+        if ts > 1e11:
+            ts = ts / 1000.0
     except (TypeError, ValueError):
         ts = 0.0
 
@@ -191,7 +194,8 @@ def save_image_payload(
     device_dir = images_dir / device_id
     device_dir.mkdir(parents=True, exist_ok=True)
     safe_img_id = re.sub(r"[^A-Za-z0-9._-]", "_", str(image_id)).strip("._")[:64] or "img"
-    stem = f"{int(ts) if ts else int(time.time())}_{safe_img_id}"
+    uniq = f"_{uuid.uuid4().hex[:6]}" if (not image_id or image_id == "img") else ""
+    stem = f"{int(ts) if ts else int(time.time())}_{safe_img_id}{uniq}"
     path = device_dir / f"{stem}.{ext}"
     path.write_bytes(raw)
 
@@ -239,6 +243,12 @@ class ChunkAssembler:
         self._ttl_s = ttl_s
         self._max_pending = max_pending
         self._lock = threading.RLock()
+
+    def clear_device(self, device_id: str) -> None:
+        with self._lock:
+            stale = [k for k in self._pending if k[0] == device_id]
+            for k in stale:
+                self._pending.pop(k, None)
 
     def _evict_stale(self, now: float) -> None:
         expired = [

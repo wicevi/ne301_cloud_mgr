@@ -362,6 +362,24 @@ class MqttBridge:
             return
         saved["device_id"] = device_id
         row = self.db.add_image(saved)
+        # Enforce per-device storage quota (FIFO evicts oldest archived photos)
+        fresh_dev = self.db.get_device(device_id) or device
+        eff_limit_mb = int(
+            fresh_dev.get("storage_limit_mb")
+            or self.settings.default_device_storage_mb
+            or 100
+        )
+        quota_res = self.db.enforce_device_storage_quota(
+            device_id, eff_limit_mb, protect_id=row["id"]
+        )
+        if quota_res.get("evicted", 0) > 0:
+            freed_mb = quota_res["freed_bytes"] / (1024 * 1024)
+            self._emit(
+                device_id,
+                "storage",
+                f"{device['name']} 超出 {eff_limit_mb} MB 存储上限，已自动清理 {quota_res['evicted']} 张最旧抓拍（释放 {freed_mb:.2f} MB）",
+                quota_res,
+            )
         chunk_meta = payload.get("_chunked")
         chunk_note = (
             f", {chunk_meta['total_chunks']} chunks"
@@ -548,6 +566,21 @@ class MqttBridge:
         ttl_s: Optional[int] = None,
         confirm_overwrite: bool = False,
     ) -> dict[str, Any]:
+        changed = self.db.mark_offline_stale(float(self.settings.offline_timeout_min) * 60.0)
+        if changed and self.on_event:
+            for item in changed:
+                try:
+                    self.on_event(
+                        {
+                            "ts": time.time(),
+                            "device_id": item["id"],
+                            "kind": "presence",
+                            "summary": f"{item['name']} {item['presence_state']} (auto)",
+                            "payload": item,
+                        }
+                    )
+                except Exception:
+                    log.exception("on_event presence failed")
         device = self.db.get_device(device_id)
         if not device:
             raise ValueError("device not found")
@@ -711,7 +744,6 @@ class MqttBridge:
         with self._lock:
             client = self._client
             if not client or not self._connected:
-                self.db.update_command(row["id"], status="failed", error="MQTT not connected")
                 raise RuntimeError("MQTT not connected")
 
         body: dict[str, Any] = {
@@ -757,6 +789,14 @@ class MqttBridge:
             {"request_id": row["request_id"], "topic": device["control_topic"]},
         )
 
+    def cleanup_deleted_device(self, device: dict[str, Any]) -> None:
+        """Best-effort clear orphan broker retain and chunk buffers when a device is deleted."""
+        self._chunks.clear_device(device["id"])
+        try:
+            self._publish_clear_retain_raw(device, wait_confirm=False)
+        except Exception:
+            log.debug("best-effort retain clear skipped for deleted device %s", device.get("id"))
+
     def clear_retain(self, device_id: str) -> None:
         device = self.db.get_device(device_id)
         if not device:
@@ -764,7 +804,6 @@ class MqttBridge:
         with self._lock:
             client = self._client
             if not client or not self._connected:
-                self.db.update_command(row["id"], status="failed", error="MQTT not connected")
                 raise RuntimeError("MQTT not connected")
         qos = max(0, min(2, int(device.get("qos") or 1)))
         info = client.publish(device["control_topic"], b"", qos=qos, retain=True)

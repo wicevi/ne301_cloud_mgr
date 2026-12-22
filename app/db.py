@@ -48,6 +48,8 @@ CREATE TABLE IF NOT EXISTS devices (
     connectivity TEXT NOT NULL DEFAULT 'unknown',
     model TEXT,
     capabilities_json TEXT,
+    quick_modes_json TEXT,
+    storage_limit_mb INTEGER,
     software_version TEXT,
     hardware_version TEXT,
     battery_percent REAL,
@@ -70,6 +72,7 @@ CREATE TABLE IF NOT EXISTS images (
     width INTEGER,
     height INTEGER,
     size_bytes INTEGER,
+    disk_bytes INTEGER NOT NULL DEFAULT 0,
     format TEXT,
     path TEXT NOT NULL,
     annotated_path TEXT,
@@ -82,6 +85,7 @@ CREATE TABLE IF NOT EXISTS images (
 
 CREATE TABLE IF NOT EXISTS firmware (
     id TEXT PRIMARY KEY,
+    device_id TEXT,
     filename TEXT NOT NULL,
     firmware_type TEXT NOT NULL DEFAULT 'app',
     version TEXT,
@@ -129,6 +133,7 @@ CREATE INDEX IF NOT EXISTS idx_images_device ON images(device_id, created_at DES
 CREATE INDEX IF NOT EXISTS idx_commands_device ON commands(device_id, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_commands_pending ON commands(device_id, status);
 CREATE INDEX IF NOT EXISTS idx_events_created ON events(created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_events_device ON events(device_id, id DESC);
 """
 
 
@@ -163,9 +168,29 @@ class Database:
             ("connectivity", "TEXT NOT NULL DEFAULT 'unknown'"),
             ("model", "TEXT"),
             ("capabilities_json", "TEXT"),
+            ("quick_modes_json", "TEXT"),
+            ("storage_limit_mb", "INTEGER"),
         ):
             if col_name not in cols:
                 self._conn.execute(f"ALTER TABLE devices ADD COLUMN {col_name} {col_def}")
+        fw_cols = {
+            r[1] for r in self._conn.execute("PRAGMA table_info(firmware)").fetchall()
+        }
+        if "device_id" not in fw_cols:
+            self._conn.execute("ALTER TABLE firmware ADD COLUMN device_id TEXT")
+        img_cols = {
+            r[1] for r in self._conn.execute("PRAGMA table_info(images)").fetchall()
+        }
+        if "disk_bytes" not in img_cols:
+            self._conn.execute("ALTER TABLE images ADD COLUMN disk_bytes INTEGER NOT NULL DEFAULT 0")
+            for irow in self._conn.execute(
+                "SELECT id, path, annotated_path, size_bytes FROM images"
+            ).fetchall():
+                dbytes = self._image_row_disk_bytes(dict(irow))
+                self._conn.execute(
+                    "UPDATE images SET disk_bytes = ? WHERE id = ?",
+                    (dbytes, irow[0]),
+                )
         # Backfill state_topic and presence_state on existing rows
         for drow in self._conn.execute(
             "SELECT id, mac_suffix, control_topic, report_topic, state_topic, online, presence_state FROM devices"
@@ -300,6 +325,8 @@ class Database:
         qos: int = 1,
         dispatch_mode: str = "auto",
         notes: str = "",
+        quick_modes_json: Optional[str] = None,
+        storage_limit_mb: Optional[int] = None,
     ) -> dict[str, Any]:
         hex_chars = "".join(c for c in mac_suffix.lower().strip() if c in "0123456789abcdef")
         if len(hex_chars) < 6:
@@ -314,14 +341,20 @@ class Database:
         cid = (client_id or "").strip() or None
         conn = connectivity if connectivity in ("always_online", "sleep_wakeup", "unknown") else "unknown"
         qos_clamped = max(0, min(2, int(qos)))
+        if storage_limit_mb is not None:
+            sl_val = int(storage_limit_mb)
+            if sl_val < 1 or sl_val > 102400:
+                raise ValueError("storage_limit_mb must be 1..102400")
+            storage_limit_mb = sl_val
         now = self._now()
         device_id = uuid.uuid4().hex
         self.execute(
             """
             INSERT INTO devices(
                 id, name, mac_suffix, control_topic, report_topic, state_topic, client_id,
-                qos, dispatch_mode, connectivity, presence_state, notes, created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'offline', ?, ?, ?)
+                qos, dispatch_mode, connectivity, presence_state, notes, quick_modes_json,
+                storage_limit_mb, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'offline', ?, ?, ?, ?, ?)
             """,
             (
                 device_id,
@@ -335,6 +368,8 @@ class Database:
                 dispatch_mode,
                 conn,
                 notes or "",
+                quick_modes_json,
+                storage_limit_mb,
                 now,
                 now,
             ),
@@ -353,12 +388,29 @@ class Database:
             "qos",
             "dispatch_mode",
             "notes",
+            "quick_modes_json",
+            "storage_limit_mb",
         }
         cur = self.get_device(device_id)
         if not cur:
             return None
         # Normalize explicit empty strings: state_topic="" re-derives, client_id="" clears to NULL.
         clear_client_id = False
+        clear_quick_modes = False
+        clear_storage_limit = False
+        if "quick_modes_json" in fields and fields["quick_modes_json"] is None:
+            clear_quick_modes = True
+            fields.pop("quick_modes_json", None)
+        if "storage_limit_mb" in fields:
+            raw_sl = fields["storage_limit_mb"]
+            if raw_sl is None or str(raw_sl).strip() == "":
+                clear_storage_limit = True
+                fields.pop("storage_limit_mb", None)
+            else:
+                sl_val = int(raw_sl)
+                if sl_val < 1 or sl_val > 102400:
+                    raise ValueError("storage_limit_mb must be 1..102400")
+                fields["storage_limit_mb"] = sl_val
         if "client_id" in fields and fields["client_id"] is not None:
             cid_s = str(fields["client_id"]).strip()
             if cid_s == "":
@@ -405,6 +457,10 @@ class Database:
                 args.append(v)
         if clear_client_id:
             sets.append("client_id = NULL")
+        if clear_quick_modes:
+            sets.append("quick_modes_json = NULL")
+        if clear_storage_limit:
+            sets.append("storage_limit_mb = NULL")
         if not sets:
             return self.get_device(device_id)
         sets.append("updated_at = ?")
@@ -420,18 +476,23 @@ class Database:
     def update_device_status(self, device_id: str, info: dict[str, Any]) -> None:
         now = self._now()
         cur = self.get_device(device_id)
-        keep_source = cur and cur.get("presence_source") in ("birth", "emqx_sys")
+        keep_source = bool(
+            cur
+            and cur.get("presence_source") in ("birth", "emqx_sys")
+            and cur.get("connectivity") == "always_online"
+            and cur.get("presence_state") == "online"
+        )
         if not info:
             self.execute(
                 """
                 UPDATE devices
                 SET last_seen_at = ?, online = 1,
                     presence_state = 'online',
-                    presence_source = COALESCE(CASE WHEN presence_source IN ('birth','emqx_sys') THEN presence_source ELSE NULL END, 'uplink'),
+                    presence_source = ?,
                     updated_at = ?
                 WHERE id = ?
                 """,
-                (now, now, device_id),
+                (now, cur["presence_source"] if keep_source else "uplink", now, device_id),
             )
             return
         raw_bat = info.get("battery_percent") if info.get("battery_percent") is not None else info.get("battery")
@@ -493,9 +554,13 @@ class Database:
         self.execute(
             """
             UPDATE devices
-            SET last_seen_at = ?, online = 1,
+            SET last_seen_at = ?,
+                online = CASE WHEN presence_state = 'sleeping' THEN 0 ELSE 1 END,
                 presence_state = CASE WHEN presence_state = 'offline' THEN 'online' ELSE presence_state END,
-                presence_source = COALESCE(presence_source, 'uplink'),
+                presence_source = CASE
+                    WHEN presence_state = 'offline' THEN 'uplink'
+                    ELSE COALESCE(presence_source, 'uplink')
+                END,
                 updated_at = ?
             WHERE id = ?
             """,
@@ -555,54 +620,85 @@ class Database:
         args.append(device_id)
         self.execute(f"UPDATE devices SET {', '.join(sets)} WHERE id = ?", tuple(args))
 
-    def mark_offline_stale(self, older_than_s: float = 600) -> None:
+    def mark_offline_stale(self, older_than_s: float = 600) -> list[dict[str, Any]]:
+        """Update stale presence states in a single transaction; return changed rows."""
         now = self._now()
         cutoff = now - older_than_s
-        # Authoritative Birth/LWT or EMQX $SYS online sessions are NOT expired by uplink inactivity.
-        # Sleep-wakeup devices transition online -> sleeping shortly after uplink, and offline only if long silent.
-        sleep_grace_cutoff = now - 60.0
-        self.execute(
-            """
-            UPDATE devices
-            SET online = 0, presence_state = 'sleeping'
-            WHERE connectivity = 'sleep_wakeup'
-              AND presence_state = 'online'
-              AND (presence_source IS NULL OR presence_source NOT IN ('birth', 'emqx_sys'))
-              AND last_seen_at IS NOT NULL AND last_seen_at < ?
-            """,
-            (sleep_grace_cutoff,),
-        )
-        # Passive / unknown devices fall back to offline_timeout_min
-        self.execute(
-            """
-            UPDATE devices
-            SET online = 0, presence_state = 'offline', presence_source = 'stale'
-            WHERE (presence_source IS NULL OR presence_source NOT IN ('birth', 'emqx_sys'))
-              AND connectivity != 'sleep_wakeup'
-              AND last_seen_at IS NOT NULL AND last_seen_at < ?
-            """,
-            (cutoff,),
-        )
-        # Sleep-wakeup devices that have not checked in for a long time (6x timeout, min 1h) -> offline
+        sleep_grace_cutoff = now - 15.0
         sleep_stale_cutoff = now - max(older_than_s * 6.0, 3600.0)
-        self.execute(
-            """
-            UPDATE devices
-            SET online = 0, presence_state = 'offline', presence_source = 'stale'
-            WHERE connectivity = 'sleep_wakeup'
-              AND presence_state = 'sleeping'
-              AND (presence_source IS NULL OR presence_source != 'emqx_sys')
-              AND last_seen_at IS NOT NULL AND last_seen_at < ?
-            """,
-            (sleep_stale_cutoff,),
-        )
+        changed: list[dict[str, Any]] = []
+        with self._lock:
+            to_sleep = self._conn.execute(
+                """
+                SELECT id, name, connectivity FROM devices
+                WHERE connectivity = 'sleep_wakeup'
+                  AND presence_state = 'online'
+                  AND (presence_source IS NULL OR presence_source != 'emqx_sys')
+                  AND last_seen_at IS NOT NULL AND last_seen_at < ?
+                """,
+                (sleep_grace_cutoff,),
+            ).fetchall()
+            if to_sleep:
+                ids = [r[0] for r in to_sleep]
+                ph = ",".join("?" for _ in ids)
+                self._conn.execute(
+                    f"UPDATE devices SET online = 0, presence_state = 'sleeping', updated_at = ? WHERE id IN ({ph})",
+                    (now, *ids),
+                )
+                for r in to_sleep:
+                    changed.append({"id": r[0], "name": r[1], "presence_state": "sleeping", "connectivity": r[2]})
+
+            to_offline_active = self._conn.execute(
+                """
+                SELECT id, name, connectivity FROM devices
+                WHERE (presence_source IS NULL OR presence_source NOT IN ('birth', 'emqx_sys'))
+                  AND connectivity != 'sleep_wakeup'
+                  AND presence_state != 'offline'
+                  AND last_seen_at IS NOT NULL AND last_seen_at < ?
+                """,
+                (cutoff,),
+            ).fetchall()
+            if to_offline_active:
+                ids = [r[0] for r in to_offline_active]
+                ph = ",".join("?" for _ in ids)
+                self._conn.execute(
+                    f"UPDATE devices SET online = 0, presence_state = 'offline', presence_source = 'stale', updated_at = ? WHERE id IN ({ph})",
+                    (now, *ids),
+                )
+                for r in to_offline_active:
+                    changed.append({"id": r[0], "name": r[1], "presence_state": "offline", "connectivity": r[2]})
+
+            to_offline_sleep = self._conn.execute(
+                """
+                SELECT id, name, connectivity FROM devices
+                WHERE connectivity = 'sleep_wakeup'
+                  AND presence_state = 'sleeping'
+                  AND (presence_source IS NULL OR presence_source != 'emqx_sys')
+                  AND last_seen_at IS NOT NULL AND last_seen_at < ?
+                """,
+                (sleep_stale_cutoff,),
+            ).fetchall()
+            if to_offline_sleep:
+                ids = [r[0] for r in to_offline_sleep]
+                ph = ",".join("?" for _ in ids)
+                self._conn.execute(
+                    f"UPDATE devices SET online = 0, presence_state = 'offline', presence_source = 'stale', updated_at = ? WHERE id IN ({ph})",
+                    (now, *ids),
+                )
+                for r in to_offline_sleep:
+                    changed.append({"id": r[0], "name": r[1], "presence_state": "offline", "connectivity": r[2]})
+
+            if changed:
+                self._conn.commit()
+        return changed
 
     def save_device_config(self, device_id: str, config_obj: Any) -> None:
         self.execute(
             """
             UPDATE devices
             SET last_config_json = ?, last_config_at = ?, last_seen_at = ?,
-                online = 1, updated_at = ?
+                online = CASE WHEN presence_state = 'online' THEN 1 ELSE online END,
+                updated_at = ?
             WHERE id = ?
             """,
             (
@@ -660,6 +756,8 @@ class Database:
                     created_at = float(meta.get("timestamp") or 0) or None
                 except Exception:
                     created_at = None
+        if created_at and float(created_at) > 1e11:
+            created_at = float(created_at) / 1000.0
         if not created_at:
             created_at = self._now()
 
@@ -671,6 +769,14 @@ class Database:
             if det < int(existing.get("detection_count") or 0):
                 det = int(existing.get("detection_count") or 0)
             ai_json = row.get("ai_json") or existing.get("ai_json")
+            old_paths_to_unlink: list[str] = []
+            if existing.get("path") and row.get("path") and existing["path"] != row["path"]:
+                old_paths_to_unlink.append(str(existing["path"]))
+            if existing.get("annotated_path") and annotated and existing["annotated_path"] != annotated:
+                old_paths_to_unlink.append(str(existing["annotated_path"]))
+            disk_bytes = self._image_row_disk_bytes(
+                {"path": row["path"], "annotated_path": annotated, "size_bytes": row.get("size_bytes") or existing.get("size_bytes")}
+            )
             self.execute(
                 """
                 UPDATE images SET
@@ -678,7 +784,7 @@ class Database:
                     ai_json = ?, metadata_json = COALESCE(?, metadata_json),
                     trigger_type = COALESCE(?, trigger_type),
                     width = COALESCE(?, width), height = COALESCE(?, height),
-                    size_bytes = COALESCE(?, size_bytes), format = COALESCE(?, format),
+                    size_bytes = COALESCE(?, size_bytes), disk_bytes = ?, format = COALESCE(?, format),
                     created_at = CASE
                         WHEN ? > 0 AND (created_at IS NULL OR created_at <= 0
                                         OR ABS(created_at - ?) > 86400)
@@ -696,6 +802,7 @@ class Database:
                     row.get("width"),
                     row.get("height"),
                     row.get("size_bytes"),
+                    disk_bytes,
                     row.get("format"),
                     float(created_at),
                     float(created_at),
@@ -703,16 +810,22 @@ class Database:
                     existing["id"],
                 ),
             )
+            for old_fp in old_paths_to_unlink:
+                try:
+                    Path(old_fp).unlink(missing_ok=True)
+                except OSError:
+                    pass
             return self.get_image(existing["id"])  # type: ignore
 
         image_pk = row.get("id") or uuid.uuid4().hex
+        disk_bytes = self._image_row_disk_bytes(row)
         self.execute(
             """
             INSERT INTO images(
                 id, device_id, image_id, created_at, trigger_type, width, height,
-                size_bytes, format, path, annotated_path, has_ai, detection_count,
+                size_bytes, disk_bytes, format, path, annotated_path, has_ai, detection_count,
                 ai_json, metadata_json
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 image_pk,
@@ -723,6 +836,7 @@ class Database:
                 row.get("width"),
                 row.get("height"),
                 row.get("size_bytes"),
+                disk_bytes,
                 row.get("format"),
                 row["path"],
                 row.get("annotated_path"),
@@ -734,55 +848,280 @@ class Database:
         )
         return self.get_image(image_pk)  # type: ignore
 
+    def update_image_annotated(self, image_pk: str, annotated_path: str, det_count: int) -> Optional[dict[str, Any]]:
+        row = self.get_image(image_pk)
+        if not row:
+            return None
+        disk_bytes = self._image_row_disk_bytes(
+            {"path": row.get("path"), "annotated_path": annotated_path, "size_bytes": row.get("size_bytes")}
+        )
+        self.execute(
+            "UPDATE images SET annotated_path = ?, detection_count = ?, has_ai = 1, disk_bytes = ? WHERE id = ?",
+            (annotated_path, int(det_count), disk_bytes, image_pk),
+        )
+        return self.get_image(image_pk)
+
     def get_image(self, image_pk: str) -> Optional[dict[str, Any]]:
         return self.fetchone("SELECT * FROM images WHERE id = ?", (image_pk,))
+
+    def query_images(
+        self,
+        device_id: Optional[str] = None,
+        limit: int = 24,
+        offset: int = 0,
+        trigger_type: Optional[str] = None,
+        has_ai: Optional[bool] = None,
+        since: Optional[float] = None,
+        until: Optional[float] = None,
+    ) -> dict[str, Any]:
+        limit = max(1, min(200, int(limit)))
+        offset = max(0, int(offset))
+        base_conds: list[str] = []
+        base_args: list[Any] = []
+        if device_id:
+            base_conds.append("device_id = ?")
+            base_args.append(device_id)
+        base_where = " AND ".join(base_conds) if base_conds else "1=1"
+
+        all_row = self.fetchone(
+            f"SELECT COUNT(*) AS cnt, SUM(CASE WHEN detection_count > 0 THEN 1 ELSE 0 END) AS ai_cnt "
+            f"FROM images WHERE {base_where}",
+            tuple(base_args),
+        )
+        all_total = int((all_row or {}).get("cnt") or 0)
+        ai_total = int((all_row or {}).get("ai_cnt") or 0)
+
+        trig_rows = self.fetchall(
+            f"SELECT LOWER(TRIM(trigger_type)) AS t, COUNT(*) AS c FROM images "
+            f"WHERE {base_where} AND trigger_type IS NOT NULL AND TRIM(trigger_type) != '' "
+            f"GROUP BY LOWER(TRIM(trigger_type)) ORDER BY c DESC, t ASC",
+            tuple(base_args),
+        )
+        triggers = [r["t"] for r in trig_rows if r.get("t")]
+
+        conds = list(base_conds)
+        args = list(base_args)
+        if trigger_type:
+            conds.append("LOWER(TRIM(COALESCE(trigger_type, ''))) = ?")
+            args.append(trigger_type.strip().lower())
+        if has_ai is True:
+            conds.append("detection_count > 0")
+        elif has_ai is False:
+            conds.append("COALESCE(detection_count, 0) = 0")
+        if since is not None:
+            conds.append("created_at >= ?")
+            args.append(float(since))
+        if until is not None:
+            conds.append("created_at <= ?")
+            args.append(float(until))
+
+        where_sql = " AND ".join(conds) if conds else "1=1"
+        tot_row = self.fetchone(
+            f"SELECT COUNT(*) AS cnt FROM images WHERE {where_sql}",
+            tuple(args),
+        )
+        total = int((tot_row or {}).get("cnt") or 0)
+        items = self.fetchall(
+            f"SELECT * FROM images WHERE {where_sql} ORDER BY created_at DESC, rowid DESC LIMIT ? OFFSET ?",
+            tuple(args + [limit, offset]),
+        )
+        return {
+            "items": items,
+            "total": total,
+            "limit": limit,
+            "offset": offset,
+            "all_total": all_total,
+            "ai_total": ai_total,
+            "triggers": triggers,
+        }
 
     def list_images(
         self, device_id: Optional[str] = None, limit: int = 50, offset: int = 0
     ) -> list[dict[str, Any]]:
-        # Collapse historical duplicates by device image_id (keep newest rowid).
-        if device_id:
-            return self.fetchall(
-                """
-                SELECT * FROM images
-                WHERE device_id = ?
-                  AND (
-                    image_id IS NULL OR image_id = '' OR image_id = 'img'
-                    OR rowid = (
-                      SELECT MAX(rowid) FROM images i2
-                      WHERE i2.device_id = images.device_id
-                        AND i2.image_id = images.image_id
-                    )
-                  )
-                ORDER BY created_at DESC LIMIT ? OFFSET ?
-                """,
-                (device_id, limit, offset),
-            )
+        return self.query_images(device_id=device_id, limit=limit, offset=offset)["items"]
+
+    def list_images_for_export(
+        self,
+        device_id: str,
+        trigger_type: Optional[str] = None,
+        has_ai: Optional[bool] = None,
+        since: Optional[float] = None,
+        until: Optional[float] = None,
+    ) -> list[dict[str, Any]]:
+        conds = ["device_id = ?"]
+        args: list[Any] = [device_id]
+        if trigger_type:
+            conds.append("LOWER(TRIM(COALESCE(trigger_type, ''))) = ?")
+            args.append(trigger_type.strip().lower())
+        if has_ai is True:
+            conds.append("detection_count > 0")
+        elif has_ai is False:
+            conds.append("COALESCE(detection_count, 0) = 0")
+        if since is not None:
+            conds.append("created_at >= ?")
+            args.append(float(since))
+        if until is not None:
+            conds.append("created_at <= ?")
+            args.append(float(until))
+        where_sql = " AND ".join(conds)
         return self.fetchall(
-            """
-            SELECT * FROM images
-            WHERE image_id IS NULL OR image_id = '' OR image_id = 'img'
-               OR rowid = (
-                 SELECT MAX(rowid) FROM images i2
-                 WHERE i2.device_id = images.device_id
-                   AND i2.image_id = images.image_id
-               )
-            ORDER BY created_at DESC LIMIT ? OFFSET ?
-            """,
-            (limit, offset),
+            f"SELECT * FROM images WHERE {where_sql} ORDER BY created_at DESC, rowid DESC",
+            tuple(args),
         )
+
+    @staticmethod
+    def _image_row_disk_bytes(row: dict[str, Any]) -> int:
+        total = 0
+        raw_p = row.get("path")
+        if raw_p:
+            try:
+                p = Path(str(raw_p))
+                if p.is_file():
+                    total += p.stat().st_size
+            except OSError:
+                pass
+        ann_p = row.get("annotated_path")
+        if ann_p and ann_p != raw_p:
+            try:
+                ap = Path(str(ann_p))
+                if ap.is_file():
+                    total += ap.stat().st_size
+            except OSError:
+                pass
+        if total == 0:
+            total = int(row.get("size_bytes") or 0)
+        return total
+
+    def get_all_devices_storage_stats(self) -> dict[str, dict[str, int]]:
+        rows = self.fetchall(
+            """
+            SELECT device_id, COUNT(*) AS cnt,
+                   COALESCE(SUM(CASE WHEN disk_bytes > 0 THEN disk_bytes ELSE COALESCE(size_bytes, 0) END), 0) AS used
+            FROM images
+            GROUP BY device_id
+            """
+        )
+        return {
+            r["device_id"]: {"image_count": int(r["cnt"] or 0), "used_bytes": int(r["used"] or 0)}
+            for r in rows
+            if r.get("device_id")
+        }
+
+    def get_device_storage_stats(self, device_id: str) -> dict[str, int]:
+        row = self.fetchone(
+            """
+            SELECT COUNT(*) AS cnt,
+                   COALESCE(SUM(CASE WHEN disk_bytes > 0 THEN disk_bytes ELSE COALESCE(size_bytes, 0) END), 0) AS used
+            FROM images
+            WHERE device_id = ?
+            """,
+            (device_id,),
+        )
+        return {
+            "image_count": int((row or {}).get("cnt") or 0),
+            "used_bytes": int((row or {}).get("used") or 0),
+        }
+
+    def enforce_device_storage_quota(
+        self,
+        device_id: str,
+        limit_mb: int,
+        protect_id: Optional[str] = None,
+    ) -> dict[str, int]:
+        """FIFO evict oldest images for a device until disk usage <= limit_mb.
+        DB deletes run under lock using persisted disk_bytes; file unlinks run outside lock.
+        """
+        limit_bytes = max(1, int(limit_mb)) * 1024 * 1024
+        files_to_unlink: list[str] = []
+        with self._lock:
+            rows = self.fetchall(
+                """
+                SELECT id, path, annotated_path, size_bytes, disk_bytes, created_at
+                FROM images
+                WHERE device_id = ?
+                ORDER BY created_at ASC, rowid ASC
+                """,
+                (device_id,),
+            )
+            sized = [
+                (r, int(r.get("disk_bytes") or r.get("size_bytes") or 0))
+                for r in rows
+            ]
+            total_bytes = sum(sz for _, sz in sized)
+            evicted_ids: list[str] = []
+            freed_bytes = 0
+            remaining = len(sized)
+            for row, sz in sized:
+                if total_bytes <= limit_bytes or remaining <= 1:
+                    break
+                if protect_id and row["id"] == protect_id:
+                    continue
+                evicted_ids.append(row["id"])
+                for col in ("path", "annotated_path"):
+                    fp = row.get(col)
+                    if fp:
+                        files_to_unlink.append(str(fp))
+                total_bytes = max(0, total_bytes - sz)
+                freed_bytes += sz
+                remaining -= 1
+            if evicted_ids:
+                ph = ",".join("?" for _ in evicted_ids)
+                self._conn.execute(f"DELETE FROM images WHERE id IN ({ph})", tuple(evicted_ids))
+                self._conn.commit()
+        for fp in files_to_unlink:
+            try:
+                Path(fp).unlink(missing_ok=True)
+            except OSError:
+                pass
+        return {
+            "evicted": len(evicted_ids),
+            "freed_bytes": freed_bytes,
+            "used_bytes": total_bytes,
+            "remaining_count": remaining,
+        }
+
+    def has_active_ota_referencing_firmware(
+        self, fw_id: str, exclude_device_id: Optional[str] = None
+    ) -> bool:
+        pattern = f"%/api/firmware/{fw_id}/download%"
+        if exclude_device_id:
+            row = self.fetchone(
+                """
+                SELECT 1 FROM commands
+                WHERE cmd = 'ota_update'
+                  AND device_id != ?
+                  AND status IN ('queued', 'sent', 'progress')
+                  AND COALESCE(params_json, '') LIKE ?
+                LIMIT 1
+                """,
+                (exclude_device_id, pattern),
+            )
+        else:
+            row = self.fetchone(
+                """
+                SELECT 1 FROM commands
+                WHERE cmd = 'ota_update'
+                  AND status IN ('queued', 'sent', 'progress')
+                  AND COALESCE(params_json, '') LIKE ?
+                LIMIT 1
+                """,
+                (pattern,),
+            )
+        return row is not None
 
     # ---------- firmware ----------
 
     def add_firmware(self, row: dict[str, Any]) -> dict[str, Any]:
         fw_id = row.get("id") or uuid.uuid4().hex
+        dev_id = (str(row.get("device_id") or "").strip()) or None
         self.execute(
             """
-            INSERT INTO firmware(id, filename, firmware_type, version, size_bytes, sha256, created_at, notes)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            INSERT INTO firmware(id, device_id, filename, firmware_type, version, size_bytes, sha256, created_at, notes)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 fw_id,
+                dev_id,
                 row["filename"],
                 row.get("firmware_type") or "app",
                 row.get("version"),
@@ -793,6 +1132,23 @@ class Database:
             ),
         )
         return self.get_firmware(fw_id)  # type: ignore
+
+    def list_firmware_for_device(
+        self, device_id: str, include_unowned: bool = False
+    ) -> list[dict[str, Any]]:
+        if include_unowned:
+            return self.fetchall(
+                "SELECT * FROM firmware WHERE device_id = ? OR device_id IS NULL ORDER BY created_at DESC",
+                (device_id,),
+            )
+        return self.fetchall(
+            "SELECT * FROM firmware WHERE device_id = ? ORDER BY created_at DESC",
+            (device_id,),
+        )
+
+    def delete_device_events(self, device_id: str) -> int:
+        cur = self.execute("DELETE FROM events WHERE device_id = ?", (device_id,))
+        return cur.rowcount
 
     def get_firmware(self, fw_id: str) -> Optional[dict[str, Any]]:
         return self.fetchone("SELECT * FROM firmware WHERE id = ?", (fw_id,))
@@ -845,20 +1201,88 @@ class Database:
             (request_id,),
         )
 
+    def query_commands(
+        self,
+        device_id: Optional[str] = None,
+        limit: int = 20,
+        offset: int = 0,
+        cmd: Optional[str] = None,
+        status: Optional[str] = None,
+        dispatch_mode: Optional[str] = None,
+        q: Optional[str] = None,
+        since: Optional[float] = None,
+        until: Optional[float] = None,
+    ) -> dict[str, Any]:
+        limit = max(1, min(200, int(limit)))
+        offset = max(0, int(offset))
+        conds: list[str] = []
+        args: list[Any] = []
+        if device_id:
+            conds.append("device_id = ?")
+            args.append(device_id)
+        if cmd:
+            c = cmd.strip().lower()
+            aliases = {
+                "config_set": ("config_set", "config_update"),
+                "config_update": ("config_set", "config_update"),
+                "config_get": ("config_get", "config_report"),
+                "config_report": ("config_get", "config_report"),
+                "reboot": ("reboot", "restart"),
+                "restart": ("reboot", "restart"),
+            }
+            group = aliases.get(c)
+            if group:
+                placeholders = ",".join("?" for _ in group)
+                conds.append(f"LOWER(cmd) IN ({placeholders})")
+                args.extend(group)
+            else:
+                conds.append("LOWER(cmd) = ?")
+                args.append(c)
+        if status:
+            conds.append("LOWER(status) = ?")
+            args.append(status.strip().lower())
+        if dispatch_mode:
+            dm = dispatch_mode.strip().lower()
+            if dm in ("after_image", "after_uplink"):
+                conds.append("LOWER(dispatch_mode) IN ('after_image', 'after_uplink')")
+            else:
+                conds.append("LOWER(dispatch_mode) = ?")
+                args.append(dm)
+        if q:
+            like = f"%{q.strip()}%"
+            conds.append(
+                "(request_id LIKE ? OR cmd LIKE ? OR COALESCE(params_json, '') LIKE ? "
+                "OR COALESCE(error, '') LIKE ? OR COALESCE(ack_json, '') LIKE ?)"
+            )
+            args.extend([like, like, like, like, like])
+        if since is not None:
+            conds.append("created_at >= ?")
+            args.append(float(since))
+        if until is not None:
+            conds.append("created_at <= ?")
+            args.append(float(until))
+
+        where_sql = f"WHERE {' AND '.join(conds)}" if conds else ""
+        tot_row = self.fetchone(
+            f"SELECT COUNT(*) AS cnt FROM commands {where_sql}",
+            tuple(args),
+        )
+        total = int((tot_row or {}).get("cnt") or 0)
+        items = self.fetchall(
+            f"SELECT * FROM commands {where_sql} ORDER BY created_at DESC LIMIT ? OFFSET ?",
+            tuple(args + [limit, offset]),
+        )
+        return {
+            "items": items,
+            "total": total,
+            "limit": limit,
+            "offset": offset,
+        }
+
     def list_commands(
         self, device_id: Optional[str] = None, limit: int = 50
     ) -> list[dict[str, Any]]:
-        if device_id:
-            return self.fetchall(
-                """
-                SELECT * FROM commands WHERE device_id = ?
-                ORDER BY created_at DESC LIMIT ?
-                """,
-                (device_id, limit),
-            )
-        return self.fetchall(
-            "SELECT * FROM commands ORDER BY created_at DESC LIMIT ?", (limit,)
-        )
+        return self.query_commands(device_id=device_id, limit=limit, offset=0)["items"]
 
     def list_queued_after_image(self, device_id: str) -> list[dict[str, Any]]:
         return self.fetchall(
@@ -983,10 +1407,65 @@ class Database:
             ),
         )
 
-    def list_events(self, limit: int = 100) -> list[dict[str, Any]]:
-        return self.fetchall(
-            "SELECT * FROM events ORDER BY id DESC LIMIT ?", (limit,)
+    def query_events(
+        self,
+        device_id: Optional[str] = None,
+        include_global: bool = True,
+        kind: Optional[str] = None,
+        q: Optional[str] = None,
+        since: Optional[float] = None,
+        until: Optional[float] = None,
+        limit: int = 20,
+        offset: int = 0,
+    ) -> dict[str, Any]:
+        limit = max(1, min(200, int(limit)))
+        offset = max(0, int(offset))
+        conds: list[str] = []
+        args: list[Any] = []
+        if device_id:
+            if include_global:
+                conds.append("(device_id = ? OR device_id IS NULL)")
+            else:
+                conds.append("device_id = ?")
+            args.append(device_id)
+        if kind:
+            kinds = [k.strip() for k in kind.split(",") if k.strip()]
+            if len(kinds) == 1:
+                conds.append("kind = ?")
+                args.append(kinds[0])
+            elif kinds:
+                placeholders = ",".join("?" for _ in kinds)
+                conds.append(f"kind IN ({placeholders})")
+                args.extend(kinds)
+        if q:
+            like = f"%{q.strip()}%"
+            conds.append("(summary LIKE ? OR COALESCE(payload_json, '') LIKE ?)")
+            args.extend([like, like])
+        if since is not None:
+            conds.append("created_at >= ?")
+            args.append(float(since))
+        if until is not None:
+            conds.append("created_at <= ?")
+            args.append(float(until))
+        where_sql = f"WHERE {' AND '.join(conds)}" if conds else ""
+        tot_row = self.fetchone(
+            f"SELECT COUNT(*) AS cnt FROM events {where_sql}",
+            tuple(args),
         )
+        total = int((tot_row or {}).get("cnt") or 0)
+        items = self.fetchall(
+            f"SELECT * FROM events {where_sql} ORDER BY id DESC LIMIT ? OFFSET ?",
+            tuple(args + [limit, offset]),
+        )
+        return {
+            "items": items,
+            "total": total,
+            "limit": limit,
+            "offset": offset,
+        }
+
+    def list_events(self, limit: int = 100) -> list[dict[str, Any]]:
+        return self.query_events(limit=limit, offset=0)["items"]
 
     # ---------- kv settings ----------
 
