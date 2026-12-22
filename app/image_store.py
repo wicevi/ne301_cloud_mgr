@@ -2,12 +2,17 @@ from __future__ import annotations
 
 import base64
 import json
+import logging
 import re
+import threading
+import time
 from io import BytesIO
 from pathlib import Path
 from typing import Any, Optional
 
 from PIL import Image, ImageDraw, ImageFont
+
+log = logging.getLogger("ne301.image")
 
 
 DATA_URL_RE = re.compile(r"^data:image/[^;]+;base64,", re.IGNORECASE)
@@ -113,30 +118,80 @@ def save_image_payload(
     device_id: str,
     payload: dict[str, Any],
     draw_ai: bool = True,
+    raw_bytes: Optional[bytes] = None,
 ) -> Optional[dict[str, Any]]:
-    """Persist a single-shot MQTT image JSON (image_data present)."""
-    image_data = payload.get("image_data")
-    if not image_data or not isinstance(image_data, str):
+    """Persist a single-shot or assembled MQTT image payload."""
+    if raw_bytes is not None:
+        raw = raw_bytes
+    else:
+        image_data = payload.get("image_data")
+        if not image_data or not isinstance(image_data, str):
+            return None
+        try:
+            raw = decode_image_data(image_data)
+        except Exception:
+            return None
+
+    if not raw:
         return None
 
-    try:
-        raw = decode_image_data(image_data)
-    except Exception:
-        return None
-
-    meta = payload.get("metadata") or {}
+    meta = dict(payload.get("metadata") or {})
     image_id = meta.get("image_id") or "img"
     # Device RTC capture time (not cloud receive time).
     try:
         ts = float(meta.get("timestamp") or 0)
     except (TypeError, ValueError):
         ts = 0.0
-    fmt = (meta.get("format") or "jpeg").lower()
+
+    # Probe actual pixel dimensions and format when omitted or zero in JSON
+    # (e.g. NE101 values.image or minimal third-party payloads).
+    width = meta.get("width")
+    height = meta.get("height")
+    probed_fmt = None
+    try:
+        if not width or not height or not meta.get("format"):
+            with Image.open(BytesIO(raw)) as probe_img:
+                pw, ph = probe_img.size
+                if not width or int(width) <= 0:
+                    width = pw
+                    meta["width"] = pw
+                if not height or int(height) <= 0:
+                    height = ph
+                    meta["height"] = ph
+                if probe_img.format:
+                    probed_fmt = probe_img.format.lower()
+    except Exception:
+        pass
+
+    fmt = (meta.get("format") or probed_fmt or "jpeg").lower()
+    fmt = re.sub(r"[^a-z0-9]", "", fmt) or "jpeg"
+    meta["format"] = fmt
+    meta.setdefault("size", len(raw))
     ext = "jpg" if fmt in ("jpeg", "jpg") else fmt
+
+    # Preserve per-image device_info snapshot, chunk transfer stats, and extra telemetry
+    # so historical image views keep exact battery/power/fw/signal state at capture time.
+    dev_info = payload.get("device_info")
+    if isinstance(dev_info, dict) and dev_info:
+        meta["device_info"] = {
+            k: v for k, v in dev_info.items()
+            if k not in ("image", "image_data") and not (isinstance(v, str) and len(v) > 1024)
+        }
+    chunk_meta = payload.get("_chunked")
+    if isinstance(chunk_meta, dict) and chunk_meta:
+        meta["_chunked"] = chunk_meta
+    extra_fields = {
+        k: v for k, v in payload.items()
+        if k not in ("image_data", "image", "metadata", "device_info", "ai_result", "_chunked", "encoding", "values")
+        and not (isinstance(v, str) and len(v) > 512)
+    }
+    if extra_fields:
+        meta["extra"] = extra_fields
 
     device_dir = images_dir / device_id
     device_dir.mkdir(parents=True, exist_ok=True)
-    stem = f"{int(ts) if ts else int(__import__('time').time())}_{image_id}"
+    safe_img_id = re.sub(r"[^A-Za-z0-9._-]", "_", str(image_id)).strip("._")[:64] or "img"
+    stem = f"{int(ts) if ts else int(time.time())}_{safe_img_id}"
     path = device_dir / f"{stem}.{ext}"
     path.write_bytes(raw)
 
@@ -158,8 +213,8 @@ def save_image_payload(
         "image_id": image_id,
         "created_at": ts if ts > 0 else None,
         "trigger_type": meta.get("trigger_type"),
-        "width": meta.get("width"),
-        "height": meta.get("height"),
+        "width": width,
+        "height": height,
         "size_bytes": meta.get("size") or len(raw),
         "format": fmt,
         "path": str(path),
@@ -172,51 +227,165 @@ def save_image_payload(
 
 
 class ChunkAssembler:
-    """Assemble image_chunked_header + image_chunk messages."""
+    """Assemble image_chunked_header + image_chunk messages per device.
 
-    def __init__(self) -> None:
-        self._pending: dict[str, dict[str, Any]] = {}
+    Handles out-of-order chunk arrival (chunks arriving before header),
+    isolates pending buffers by (device_id, image_id), validates chunk indices,
+    and evicts stale incomplete transfers to prevent unbounded memory growth.
+    """
 
-    def feed(self, payload: dict[str, Any]) -> Optional[dict[str, Any]]:
-        msg_type = payload.get("type")
-        if msg_type == "image_chunked_header":
-            image_id = payload.get("image_id") or ""
-            self._pending[image_id] = {
-                "header": payload,
-                "chunks": {},
-                "total": int(payload.get("total_chunks") or 0),
-            }
+    def __init__(self, ttl_s: float = 120.0, max_pending: int = 32) -> None:
+        self._pending: dict[tuple[str, str], dict[str, Any]] = {}
+        self._ttl_s = ttl_s
+        self._max_pending = max_pending
+        self._lock = threading.RLock()
+
+    def _evict_stale(self, now: float) -> None:
+        expired = [
+            k for k, v in self._pending.items() if now - v["updated_at"] > self._ttl_s
+        ]
+        for k in expired:
+            st = self._pending.pop(k, None)
+            if st:
+                log.warning(
+                    "evicting stale chunk transfer device=%s image_id=%s (%d/%d chunks)",
+                    k[0],
+                    k[1],
+                    len(st["chunks"]),
+                    st["total"],
+                )
+        while len(self._pending) >= self._max_pending:
+            oldest_key = min(self._pending, key=lambda k: self._pending[k]["updated_at"])
+            self._pending.pop(oldest_key, None)
+
+    def _try_complete(
+        self, key: tuple[str, str]
+    ) -> Optional[tuple[dict[str, Any], bytes]]:
+        state = self._pending.get(key)
+        if not state or state["header"] is None or state["total"] <= 0:
+            return None
+        total = state["total"]
+        if len(state["chunks"]) < total:
+            return None
+        if not all(i in state["chunks"] for i in range(total)):
             return None
 
-        if msg_type == "image_chunk":
-            image_id = payload.get("image_id") or ""
-            state = self._pending.get(image_id)
-            if not state:
+        blob = b"".join(state["chunks"][i] for i in range(total))
+        header = state["header"]
+        del self._pending[key]
+
+        expected_size = int(header.get("total_size") or 0)
+        if expected_size > 0 and len(blob) != expected_size:
+            log.warning(
+                "chunked image size mismatch device=%s image_id=%s got=%d expected=%d",
+                key[0],
+                key[1],
+                len(blob),
+                expected_size,
+            )
+
+        image_id = key[1]
+        meta = dict(header.get("metadata") or {})
+        meta.setdefault("image_id", image_id)
+        meta.setdefault("size", expected_size or len(blob))
+        meta.setdefault("format", "jpeg")
+
+        assembled_payload = {
+            "metadata": meta,
+            "ai_result": header.get("ai_result"),
+            "encoding": "base64",
+            "device_info": header.get("device_info"),
+            "_chunked": {
+                "total_chunks": total,
+                "chunk_size": header.get("chunk_size"),
+                "total_size": expected_size or len(blob),
+            },
+        }
+        return assembled_payload, blob
+
+    def feed(
+        self, payload: dict[str, Any], device_id: str = ""
+    ) -> Optional[tuple[dict[str, Any], bytes]]:
+        msg_type = payload.get("type")
+        if msg_type not in ("image_chunked_header", "image_chunk"):
+            return None
+
+        image_id = str(payload.get("image_id") or "").strip()
+        if not image_id:
+            return None
+
+        key = (device_id, image_id)
+        now = time.monotonic()
+
+        with self._lock:
+            self._evict_stale(now)
+
+            if msg_type == "image_chunked_header":
+                try:
+                    total = int(payload.get("total_chunks") or 0)
+                except (TypeError, ValueError):
+                    total = 0
+                if total <= 0 or total > 4096:
+                    log.warning(
+                        "invalid total_chunks=%s for device=%s image_id=%s",
+                        payload.get("total_chunks"),
+                        device_id,
+                        image_id,
+                    )
+                    return None
+                state = self._pending.get(key)
+                if state is None:
+                    state = {"header": payload, "chunks": {}, "total": total, "updated_at": now}
+                    self._pending[key] = state
+                else:
+                    state["header"] = payload
+                    state["total"] = total
+                    state["updated_at"] = now
+                log.info(
+                    "chunk header device=%s image_id=%s total_chunks=%d chunk_size=%s total_size=%s",
+                    device_id,
+                    image_id,
+                    total,
+                    payload.get("chunk_size"),
+                    payload.get("total_size"),
+                )
+                return self._try_complete(key)
+
+            # image_chunk
+            try:
+                idx = int(payload.get("chunk_index"))
+                total = int(payload.get("total_chunks") or 0)
+            except (TypeError, ValueError):
                 return None
-            idx = int(payload.get("chunk_index") or 0)
+            if idx < 0 or (total > 0 and idx >= total) or idx >= 4096:
+                log.warning(
+                    "invalid chunk_index=%d total=%d device=%s image_id=%s",
+                    idx,
+                    total,
+                    device_id,
+                    image_id,
+                )
+                return None
             data_b64 = payload.get("data") or ""
             try:
-                state["chunks"][idx] = base64.b64decode(data_b64)
-            except Exception:
+                raw_chunk = base64.b64decode(data_b64)
+            except Exception as exc:
+                log.warning(
+                    "chunk base64 decode failed device=%s image_id=%s idx=%d: %s",
+                    device_id,
+                    image_id,
+                    idx,
+                    exc,
+                )
                 return None
-            if len(state["chunks"]) >= state["total"] > 0:
-                parts = [state["chunks"][i] for i in range(state["total"]) if i in state["chunks"]]
-                if len(parts) != state["total"]:
-                    return None
-                blob = b"".join(parts)
-                header = state["header"]
-                del self._pending[image_id]
-                # Build a synthetic single-shot payload for save_image_payload
-                b64 = base64.b64encode(blob).decode("ascii")
-                return {
-                    "metadata": header.get("metadata") or {
-                        "image_id": image_id,
-                        "size": header.get("total_size"),
-                        "format": "jpeg",
-                    },
-                    "ai_result": header.get("ai_result"),
-                    "image_data": b64,
-                    "encoding": "base64",
-                    "device_info": header.get("device_info"),
-                }
-        return None
+
+            state = self._pending.get(key)
+            if state is None:
+                # Out-of-order chunk arrived before header; buffer it until header arrives.
+                state = {"header": None, "chunks": {}, "total": total, "updated_at": now}
+                self._pending[key] = state
+            state["chunks"][idx] = raw_chunk
+            if state["total"] <= 0 and total > 0:
+                state["total"] = total
+            state["updated_at"] = now
+            return self._try_complete(key)

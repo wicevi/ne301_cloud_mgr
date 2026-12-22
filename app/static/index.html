@@ -285,15 +285,28 @@ if (typeof module !== 'undefined') module.exports = globalThis.tailwind.config;
   <div id="modal-image" class="hidden fixed inset-0 z-50 flex items-center justify-center p-gutter-md bg-light-inverse-surface/40" role="dialog" aria-modal="true">
     <div class="w-full max-w-5xl max-h-[90vh] overflow-y-auto bg-light-surface-container-lowest border border-light-outline-variant rounded-sm p-gutter-md flex flex-col gap-gutter-md">
       <header class="flex flex-wrap items-center justify-between gap-gutter-sm">
-        <p id="modal-image-caption" class="font-body text-body-sm text-light-on-surface-variant"></p>
-        <div class="flex items-center gap-gutter-sm">
+        <div class="flex items-center gap-gutter-sm min-w-0">
+          <div class="inline-flex rounded-xs border border-light-outline-variant bg-light-surface-container-low p-0.5 shrink-0" role="group" aria-label="切换图片">
+            <button type="button" id="modal-image-prev" title="上一张 (←)" class="px-gutter-xs py-0.5 rounded-xs font-label text-label-sm text-light-on-surface hover:bg-light-surface-container-lowest disabled:opacity-40">‹</button>
+            <span id="modal-image-pos" class="px-gutter-xs py-0.5 font-mono text-mono-sm text-light-on-surface-variant tabular-nums">—</span>
+            <button type="button" id="modal-image-next" title="下一张 (→)" class="px-gutter-xs py-0.5 rounded-xs font-label text-label-sm text-light-on-surface hover:bg-light-surface-container-lowest disabled:opacity-40">›</button>
+          </div>
+          <p id="modal-image-caption" class="font-body text-body-sm text-light-on-surface-variant truncate"></p>
+        </div>
+        <div class="flex flex-wrap items-center gap-gutter-sm">
+          <div id="modal-image-view-toggle" class="inline-flex rounded-xs border border-light-outline-variant bg-light-surface-container-low p-0.5" role="group">
+            <button type="button" id="modal-image-btn-ai" class="px-gutter-sm py-gutter-xs rounded-xs font-label text-label-sm">AI 标注</button>
+            <button type="button" id="modal-image-btn-raw" class="px-gutter-sm py-gutter-xs rounded-xs font-label text-label-sm">原图</button>
+          </div>
+          <a id="modal-image-download" href="#" download class="inline-flex items-center gap-gutter-xs px-gutter-md py-gutter-xs rounded-xs border border-light-outline-variant bg-light-surface-container-low text-light-on-surface font-label text-label-md hover:bg-light-surface-container">下载</a>
           <button type="button" id="modal-image-redraw" class="inline-flex items-center gap-gutter-xs px-gutter-md py-gutter-xs rounded-xs border border-light-outline-variant bg-light-surface-container-low text-light-on-surface font-label text-label-md hover:bg-light-surface-container">重新绘制 AI 框</button>
-          <button type="button" data-modal-close="modal-image" class="inline-flex items-center justify-center w-9 h-9 rounded-xs border border-light-outline-variant text-light-on-surface-variant hover:bg-light-surface-container-low" aria-label="关闭">
+          <button type="button" data-modal-close="modal-image" class="inline-flex items-center justify-center w-9 h-9 rounded-xs border border-light-outline-variant text-light-on-surface-variant hover:bg-light-surface-container-low" aria-label="关闭 (Esc)">
             <span class="material-symbols-outlined">close</span>
           </button>
         </div>
       </header>
-      <img id="modal-image-preview" alt="图片预览" class="w-full max-h-[70vh] object-contain bg-light-surface-container border border-light-outline-variant rounded-xs">
+      <img id="modal-image-preview" alt="图片预览" class="w-full max-h-[60vh] object-contain bg-light-surface-container border border-light-outline-variant rounded-xs">
+      <div id="modal-image-details" class="flex flex-col gap-gutter-md"></div>
     </div>
   </div>
 

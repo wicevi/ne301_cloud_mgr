@@ -1,12 +1,30 @@
 from __future__ import annotations
 
 import json
+import re
 import sqlite3
 import threading
 import time
 import uuid
 from pathlib import Path
 from typing import Any, Optional
+
+
+def derive_state_topic(
+    report_topic: Optional[str],
+    control_topic: Optional[str],
+    mac_suffix: str,
+) -> str:
+    """Derive per-device CT-Remote/1 state topic matching firmware convention."""
+    for src in (report_topic or "", control_topic or ""):
+        src = src.strip()
+        if not src:
+            continue
+        for marker in ("/upload/", "/down/", "/up/"):
+            idx = src.find(marker)
+            if idx > 0:
+                return f"{src[:idx]}/state"
+    return f"ne301/{mac_suffix}/state"
 
 
 SCHEMA = """
@@ -16,13 +34,20 @@ CREATE TABLE IF NOT EXISTS devices (
     mac_suffix TEXT NOT NULL UNIQUE,
     control_topic TEXT NOT NULL,
     report_topic TEXT NOT NULL,
+    state_topic TEXT,
+    client_id TEXT,
     qos INTEGER NOT NULL DEFAULT 1,
-    dispatch_mode TEXT NOT NULL DEFAULT 'retain',
+    dispatch_mode TEXT NOT NULL DEFAULT 'auto',
     notes TEXT NOT NULL DEFAULT '',
     created_at REAL NOT NULL,
     updated_at REAL NOT NULL,
     last_seen_at REAL,
     online INTEGER NOT NULL DEFAULT 0,
+    presence_state TEXT NOT NULL DEFAULT 'offline',
+    presence_source TEXT,
+    connectivity TEXT NOT NULL DEFAULT 'unknown',
+    model TEXT,
+    capabilities_json TEXT,
     software_version TEXT,
     hardware_version TEXT,
     battery_percent REAL,
@@ -74,6 +99,8 @@ CREATE TABLE IF NOT EXISTS commands (
     params_json TEXT,
     dispatch_mode TEXT NOT NULL,
     retain INTEGER NOT NULL DEFAULT 0,
+    ttl_s INTEGER,
+    expires_at REAL,
     status TEXT NOT NULL DEFAULT 'queued',
     created_at REAL NOT NULL,
     sent_at REAL,
@@ -92,6 +119,12 @@ CREATE TABLE IF NOT EXISTS events (
     payload_json TEXT
 );
 
+CREATE TABLE IF NOT EXISTS kv_settings (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL,
+    updated_at REAL NOT NULL
+);
+
 CREATE INDEX IF NOT EXISTS idx_images_device ON images(device_id, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_commands_device ON commands(device_id, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_commands_pending ON commands(device_id, status);
@@ -105,6 +138,9 @@ class Database:
         self._lock = threading.RLock()
         self._conn = sqlite3.connect(str(path), check_same_thread=False)
         self._conn.row_factory = sqlite3.Row
+        self._conn.execute("PRAGMA journal_mode = WAL")
+        self._conn.execute("PRAGMA synchronous = NORMAL")
+        self._conn.execute("PRAGMA busy_timeout = 5000")
         self._conn.execute("PRAGMA foreign_keys = ON")
         self._conn.executescript(SCHEMA)
         self._migrate()
@@ -119,6 +155,39 @@ class Database:
             self._conn.execute("ALTER TABLE devices ADD COLUMN last_config_json TEXT")
         if "last_config_at" not in cols:
             self._conn.execute("ALTER TABLE devices ADD COLUMN last_config_at REAL")
+        for col_name, col_def in (
+            ("state_topic", "TEXT"),
+            ("client_id", "TEXT"),
+            ("presence_state", "TEXT NOT NULL DEFAULT 'offline'"),
+            ("presence_source", "TEXT"),
+            ("connectivity", "TEXT NOT NULL DEFAULT 'unknown'"),
+            ("model", "TEXT"),
+            ("capabilities_json", "TEXT"),
+        ):
+            if col_name not in cols:
+                self._conn.execute(f"ALTER TABLE devices ADD COLUMN {col_name} {col_def}")
+        # Backfill state_topic and presence_state on existing rows
+        for drow in self._conn.execute(
+            "SELECT id, mac_suffix, control_topic, report_topic, state_topic, online, presence_state FROM devices"
+        ).fetchall():
+            st_topic = drow[4]
+            if not st_topic:
+                st_topic = derive_state_topic(drow[3], drow[2], drow[1])
+                self._conn.execute(
+                    "UPDATE devices SET state_topic = ? WHERE id = ?", (st_topic, drow[0])
+                )
+            if not drow[6]:
+                ps = "online" if drow[5] else "offline"
+                self._conn.execute(
+                    "UPDATE devices SET presence_state = ? WHERE id = ?", (ps, drow[0])
+                )
+        cmd_cols = {
+            r[1] for r in self._conn.execute("PRAGMA table_info(commands)").fetchall()
+        }
+        if "ttl_s" not in cmd_cols:
+            self._conn.execute("ALTER TABLE commands ADD COLUMN ttl_s INTEGER")
+        if "expires_at" not in cmd_cols:
+            self._conn.execute("ALTER TABLE commands ADD COLUMN expires_at REAL")
         # Drop older duplicate rows before creating the unique image_id index.
         self._conn.execute(
             """
@@ -190,13 +259,33 @@ class Database:
 
     def get_device_by_topic(self, topic: str) -> Optional[dict[str, Any]]:
         return self.fetchone(
-            "SELECT * FROM devices WHERE report_topic = ? OR control_topic = ?",
-            (topic, topic),
+            "SELECT * FROM devices WHERE report_topic = ? OR control_topic = ? OR state_topic = ?",
+            (topic, topic, topic),
         )
+
+    def get_device_by_state_topic(self, topic: str) -> Optional[dict[str, Any]]:
+        return self.fetchone(
+            "SELECT * FROM devices WHERE state_topic = ?", (topic,)
+        )
+
+    def get_device_by_client_id(self, client_id: str) -> Optional[dict[str, Any]]:
+        cid = (client_id or "").strip()
+        if not cid:
+            return None
+        row = self.fetchone(
+            "SELECT * FROM devices WHERE lower(client_id) = lower(?)", (cid,)
+        )
+        if row:
+            return row
+        # Fallback: match trailing 6 hex digits of client_id (e.g. NE301-278C51)
+        m = re.search(r"([0-9a-f]{6})$", cid.lower())
+        if m:
+            return self.get_device_by_suffix(m.group(1))
+        return None
 
     def get_device_by_suffix(self, suffix: str) -> Optional[dict[str, Any]]:
         return self.fetchone(
-            "SELECT * FROM devices WHERE mac_suffix = ?", (suffix.lower(),)
+            "SELECT * FROM devices WHERE lower(mac_suffix) = lower(?)", (suffix.strip(),)
         )
 
     def create_device(
@@ -205,24 +294,34 @@ class Database:
         mac_suffix: str,
         control_topic: Optional[str] = None,
         report_topic: Optional[str] = None,
+        state_topic: Optional[str] = None,
+        client_id: Optional[str] = None,
+        connectivity: str = "unknown",
         qos: int = 1,
-        dispatch_mode: str = "retain",
+        dispatch_mode: str = "auto",
         notes: str = "",
     ) -> dict[str, Any]:
-        suffix = mac_suffix.lower().strip()
-        if len(suffix) < 6:
-            raise ValueError("mac_suffix must be at least 6 hex chars")
-        suffix = "".join(c for c in suffix if c in "0123456789abcdef")[-6:]
-        control = control_topic or f"ne301/{suffix}/down/control"
-        report = report_topic or f"ne301/{suffix}/upload/report"
+        hex_chars = "".join(c for c in mac_suffix.lower().strip() if c in "0123456789abcdef")
+        if len(hex_chars) < 6:
+            raise ValueError("mac_suffix must contain at least 6 hex chars")
+        suffix = hex_chars[-6:]
+        control = (control_topic or "").strip() or f"ne301/{suffix}/down/control"
+        report = (report_topic or "").strip() or f"ne301/{suffix}/upload/report"
+        state = (state_topic or "").strip() or derive_state_topic(report, control, suffix)
+        for tname, tval in (("control_topic", control), ("report_topic", report), ("state_topic", state)):
+            if "#" in tval or "+" in tval or len(tval) >= 128:
+                raise ValueError(f"invalid {tname}: wildcards forbidden and length must be < 128")
+        cid = (client_id or "").strip() or None
+        conn = connectivity if connectivity in ("always_online", "sleep_wakeup", "unknown") else "unknown"
+        qos_clamped = max(0, min(2, int(qos)))
         now = self._now()
         device_id = uuid.uuid4().hex
         self.execute(
             """
             INSERT INTO devices(
-                id, name, mac_suffix, control_topic, report_topic, qos,
-                dispatch_mode, notes, created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                id, name, mac_suffix, control_topic, report_topic, state_topic, client_id,
+                qos, dispatch_mode, connectivity, presence_state, notes, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'offline', ?, ?, ?)
             """,
             (
                 device_id,
@@ -230,8 +329,11 @@ class Database:
                 suffix,
                 control,
                 report,
-                int(qos),
+                state,
+                cid,
+                qos_clamped,
                 dispatch_mode,
+                conn,
                 notes or "",
                 now,
                 now,
@@ -244,16 +346,65 @@ class Database:
             "name",
             "control_topic",
             "report_topic",
+            "state_topic",
+            "client_id",
+            "connectivity",
+            "model",
             "qos",
             "dispatch_mode",
             "notes",
         }
+        cur = self.get_device(device_id)
+        if not cur:
+            return None
+        # Normalize explicit empty strings: state_topic="" re-derives, client_id="" clears to NULL.
+        clear_client_id = False
+        if "client_id" in fields and fields["client_id"] is not None:
+            cid_s = str(fields["client_id"]).strip()
+            if cid_s == "":
+                clear_client_id = True
+                fields.pop("client_id", None)
+            else:
+                fields["client_id"] = cid_s
+        if "state_topic" in fields and fields["state_topic"] is not None:
+            st_s = str(fields["state_topic"]).strip()
+            if st_s == "":
+                fields["state_topic"] = derive_state_topic(
+                    fields.get("report_topic", cur.get("report_topic")),
+                    fields.get("control_topic", cur.get("control_topic")),
+                    cur.get("mac_suffix") or "",
+                )
+            else:
+                fields["state_topic"] = st_s
+        elif "report_topic" in fields or "control_topic" in fields:
+            old_derived = derive_state_topic(
+                cur.get("report_topic"), cur.get("control_topic"), cur.get("mac_suffix") or ""
+            )
+            if not cur.get("state_topic") or cur.get("state_topic") == old_derived:
+                fields["state_topic"] = derive_state_topic(
+                    fields.get("report_topic", cur.get("report_topic")),
+                    fields.get("control_topic", cur.get("control_topic")),
+                    cur.get("mac_suffix") or "",
+                )
+        for tname in ("control_topic", "report_topic", "state_topic"):
+            if tname in fields and fields[tname] is not None:
+                tval = str(fields[tname]).strip()
+                if not tval or "#" in tval or "+" in tval or len(tval) >= 128:
+                    raise ValueError(f"invalid {tname}: non-empty, no wildcards, length < 128")
+                fields[tname] = tval
+        if "qos" in fields and fields["qos"] is not None:
+            fields["qos"] = max(0, min(2, int(fields["qos"])))
+        if "connectivity" in fields and fields["connectivity"] is not None:
+            if fields["connectivity"] not in ("always_online", "sleep_wakeup", "unknown"):
+                raise ValueError(f"invalid connectivity: {fields['connectivity']}")
         sets = []
         args: list[Any] = []
         for k, v in fields.items():
             if k in allowed and v is not None:
                 sets.append(f"{k} = ?")
                 args.append(v)
+        if clear_client_id:
+            sets.append("client_id = NULL")
         if not sets:
             return self.get_device(device_id)
         sets.append("updated_at = ?")
@@ -267,18 +418,66 @@ class Database:
         return cur.rowcount > 0
 
     def update_device_status(self, device_id: str, info: dict[str, Any]) -> None:
+        now = self._now()
+        cur = self.get_device(device_id)
+        keep_source = cur and cur.get("presence_source") in ("birth", "emqx_sys")
+        if not info:
+            self.execute(
+                """
+                UPDATE devices
+                SET last_seen_at = ?, online = 1,
+                    presence_state = 'online',
+                    presence_source = COALESCE(CASE WHEN presence_source IN ('birth','emqx_sys') THEN presence_source ELSE NULL END, 'uplink'),
+                    updated_at = ?
+                WHERE id = ?
+                """,
+                (now, now, device_id),
+            )
+            return
+        raw_bat = info.get("battery_percent") if info.get("battery_percent") is not None else info.get("battery")
+        bat_val = None
+        if raw_bat is not None:
+            try:
+                bat_val = float(str(raw_bat).strip().rstrip("%"))
+            except (TypeError, ValueError):
+                bat_val = None
         mapping = {
-            "software_version": info.get("software_version"),
-            "hardware_version": info.get("hardware_version"),
-            "battery_percent": info.get("battery_percent"),
+            "software_version": info.get("software_version") or info.get("fwVersion") or info.get("fw"),
+            "hardware_version": info.get("hardware_version") or info.get("hwVersion"),
+            "battery_percent": bat_val,
             "power_supply_type": info.get("power_supply_type"),
             "communication_type": info.get("communication_type"),
-            "serial_number": info.get("serial_number"),
-            "device_name": info.get("device_name"),
-            "mac_address": info.get("mac_address"),
+            "serial_number": info.get("serial_number") or info.get("devSn"),
+            "device_name": info.get("device_name") or info.get("devName"),
+            "mac_address": info.get("mac_address") or info.get("devMac"),
+            "model": info.get("model"),
         }
-        sets = ["last_seen_at = ?", "online = 1", "updated_at = ?", "last_status_json = ?"]
-        args: list[Any] = [self._now(), self._now(), json.dumps(info, ensure_ascii=False)]
+        # Merge into existing last_status_json so partial updates (e.g. boot_confirmed)
+        # do not erase previously reported telemetry like battery_percent or power_supply_type.
+        merged_status: dict[str, Any] = {}
+        if cur and cur.get("last_status_json"):
+            try:
+                prev = json.loads(cur["last_status_json"])
+                if isinstance(prev, dict):
+                    merged_status.update(prev)
+            except Exception:
+                pass
+        for k, v in info.items():
+            if k not in ("image", "image_data") and not (isinstance(v, str) and len(v) > 1024):
+                merged_status[k] = v
+        sets = [
+            "last_seen_at = ?",
+            "online = 1",
+            "presence_state = 'online'",
+            "updated_at = ?",
+            "last_status_json = ?",
+        ]
+        args: list[Any] = [now, now, json.dumps(merged_status, ensure_ascii=False)]
+        if not keep_source:
+            sets.append("presence_source = 'uplink'")
+        if info.get("connectivity") in ("always_online", "sleep_wakeup"):
+            sets.append("connectivity = ?")
+            args.append(info["connectivity"])
         for col, val in mapping.items():
             if val is not None:
                 sets.append(f"{col} = ?")
@@ -289,11 +488,113 @@ class Database:
             tuple(args),
         )
 
-    def mark_offline_stale(self, older_than_s: float = 600) -> None:
-        cutoff = self._now() - older_than_s
+    def touch_device_seen(self, device_id: str) -> None:
+        now = self._now()
         self.execute(
-            "UPDATE devices SET online = 0 WHERE last_seen_at IS NOT NULL AND last_seen_at < ?",
+            """
+            UPDATE devices
+            SET last_seen_at = ?, online = 1,
+                presence_state = CASE WHEN presence_state = 'offline' THEN 'online' ELSE presence_state END,
+                presence_source = COALESCE(presence_source, 'uplink'),
+                updated_at = ?
+            WHERE id = ?
+            """,
+            (now, now, device_id),
+        )
+
+    def update_device_presence(
+        self,
+        device_id: str,
+        presence_state: str,
+        presence_source: str,
+        connectivity: Optional[str] = None,
+        model: Optional[str] = None,
+        fw: Optional[str] = None,
+        capabilities: Optional[dict[str, Any]] = None,
+        client_id: Optional[str] = None,
+    ) -> None:
+        now = self._now()
+        ps = presence_state if presence_state in ("online", "sleeping", "offline") else "offline"
+        online_int = 1 if ps == "online" else 0
+        sets = ["presence_state = ?", "online = ?", "presence_source = ?", "updated_at = ?"]
+        args: list[Any] = [ps, online_int, presence_source, now]
+        if ps in ("online", "sleeping"):
+            sets.append("last_seen_at = ?")
+            args.append(now)
+        if connectivity in ("always_online", "sleep_wakeup"):
+            sets.append("connectivity = ?")
+            args.append(connectivity)
+        if model:
+            sets.append("model = ?")
+            args.append(str(model))
+        if fw:
+            sets.append("software_version = ?")
+            args.append(str(fw))
+        if client_id:
+            sets.append("client_id = ?")
+            args.append(str(client_id))
+        if isinstance(capabilities, dict):
+            sets.append("capabilities_json = ?")
+            args.append(json.dumps(capabilities, ensure_ascii=False))
+        args.append(device_id)
+        self.execute(f"UPDATE devices SET {', '.join(sets)} WHERE id = ?", tuple(args))
+
+    def update_device_capabilities(self, device_id: str, caps: dict[str, Any]) -> None:
+        now = self._now()
+        sets = ["capabilities_json = ?", "last_seen_at = ?", "updated_at = ?"]
+        args: list[Any] = [json.dumps(caps, ensure_ascii=False), now, now]
+        if caps.get("model"):
+            sets.append("model = ?")
+            args.append(str(caps["model"]))
+        if caps.get("fw"):
+            sets.append("software_version = ?")
+            args.append(str(caps["fw"]))
+        if caps.get("connectivity") in ("always_online", "sleep_wakeup"):
+            sets.append("connectivity = ?")
+            args.append(caps["connectivity"])
+        args.append(device_id)
+        self.execute(f"UPDATE devices SET {', '.join(sets)} WHERE id = ?", tuple(args))
+
+    def mark_offline_stale(self, older_than_s: float = 600) -> None:
+        now = self._now()
+        cutoff = now - older_than_s
+        # Authoritative Birth/LWT or EMQX $SYS online sessions are NOT expired by uplink inactivity.
+        # Sleep-wakeup devices transition online -> sleeping shortly after uplink, and offline only if long silent.
+        sleep_grace_cutoff = now - 60.0
+        self.execute(
+            """
+            UPDATE devices
+            SET online = 0, presence_state = 'sleeping'
+            WHERE connectivity = 'sleep_wakeup'
+              AND presence_state = 'online'
+              AND (presence_source IS NULL OR presence_source NOT IN ('birth', 'emqx_sys'))
+              AND last_seen_at IS NOT NULL AND last_seen_at < ?
+            """,
+            (sleep_grace_cutoff,),
+        )
+        # Passive / unknown devices fall back to offline_timeout_min
+        self.execute(
+            """
+            UPDATE devices
+            SET online = 0, presence_state = 'offline', presence_source = 'stale'
+            WHERE (presence_source IS NULL OR presence_source NOT IN ('birth', 'emqx_sys'))
+              AND connectivity != 'sleep_wakeup'
+              AND last_seen_at IS NOT NULL AND last_seen_at < ?
+            """,
             (cutoff,),
+        )
+        # Sleep-wakeup devices that have not checked in for a long time (6x timeout, min 1h) -> offline
+        sleep_stale_cutoff = now - max(older_than_s * 6.0, 3600.0)
+        self.execute(
+            """
+            UPDATE devices
+            SET online = 0, presence_state = 'offline', presence_source = 'stale'
+            WHERE connectivity = 'sleep_wakeup'
+              AND presence_state = 'sleeping'
+              AND (presence_source IS NULL OR presence_source != 'emqx_sys')
+              AND last_seen_at IS NOT NULL AND last_seen_at < ?
+            """,
+            (sleep_stale_cutoff,),
         )
 
     def save_device_config(self, device_id: str, config_obj: Any) -> None:
@@ -507,12 +808,17 @@ class Database:
 
     def add_command(self, row: dict[str, Any]) -> dict[str, Any]:
         cmd_id = row.get("id") or uuid.uuid4().hex
+        created_at = float(row.get("created_at", self._now()))
+        ttl_s = row.get("ttl_s")
+        expires_at = row.get("expires_at")
+        if expires_at is None and ttl_s is not None and int(ttl_s) > 0:
+            expires_at = created_at + float(int(ttl_s))
         self.execute(
             """
             INSERT INTO commands(
                 id, device_id, request_id, cmd, params_json, dispatch_mode,
-                retain, status, created_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                retain, ttl_s, expires_at, status, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 cmd_id,
@@ -522,8 +828,10 @@ class Database:
                 row.get("params_json"),
                 row["dispatch_mode"],
                 1 if row.get("retain") else 0,
+                int(ttl_s) if ttl_s is not None else None,
+                float(expires_at) if expires_at is not None else None,
                 row.get("status") or "queued",
-                row.get("created_at", self._now()),
+                created_at,
             ),
         )
         return self.get_command(cmd_id)  # type: ignore
@@ -556,11 +864,48 @@ class Database:
         return self.fetchall(
             """
             SELECT * FROM commands
-            WHERE device_id = ? AND status = 'queued' AND dispatch_mode = 'after_image'
+            WHERE device_id = ? AND status = 'queued' AND dispatch_mode IN ('after_image', 'after_uplink')
             ORDER BY created_at ASC
             """,
             (device_id,),
         )
+
+    def list_queued_for_modes(
+        self, device_id: str, modes: tuple[str, ...]
+    ) -> list[dict[str, Any]]:
+        if not modes:
+            return []
+        placeholders = ",".join("?" for _ in modes)
+        return self.fetchall(
+            f"""
+            SELECT * FROM commands
+            WHERE device_id = ? AND status = 'queued' AND dispatch_mode IN ({placeholders})
+            ORDER BY created_at ASC
+            """,
+            (device_id, *modes),
+        )
+
+    def expire_stale_commands(self, device_id: str) -> list[dict[str, Any]]:
+        now = self._now()
+        rows = self.fetchall(
+            """
+            SELECT * FROM commands
+            WHERE device_id = ?
+              AND status IN ('queued', 'sent')
+              AND expires_at IS NOT NULL
+              AND expires_at < ?
+            ORDER BY created_at ASC
+            """,
+            (device_id, now),
+        )
+        for r in rows:
+            self.update_command(
+                r["id"],
+                status="expired",
+                ack_at=now,
+                error="TTL expired before device execution",
+            )
+        return rows
 
     def list_open_retain_commands(self, device_id: str) -> list[dict[str, Any]]:
         """Retain publishes still awaiting a terminal device outcome."""
@@ -569,10 +914,23 @@ class Database:
             SELECT * FROM commands
             WHERE device_id = ?
               AND retain = 1
-              AND status NOT IN ('done', 'failed', 'superseded', 'cancelled')
+              AND status NOT IN ('done', 'failed', 'superseded', 'cancelled', 'expired')
             ORDER BY created_at DESC
             """,
             (device_id,),
+        )
+
+    def cancel_command(self, cmd_id: str, reason: str = "cancelled by operator") -> Optional[dict[str, Any]]:
+        row = self.get_command(cmd_id)
+        if not row:
+            return None
+        if row.get("status") in ("done", "failed", "superseded", "cancelled", "expired"):
+            return row
+        return self.update_command(
+            cmd_id,
+            status="cancelled",
+            ack_at=self._now(),
+            error=reason,
         )
 
     def supersede_open_retain_commands(
@@ -628,4 +986,20 @@ class Database:
     def list_events(self, limit: int = 100) -> list[dict[str, Any]]:
         return self.fetchall(
             "SELECT * FROM events ORDER BY id DESC LIMIT ?", (limit,)
+        )
+
+    # ---------- kv settings ----------
+
+    def get_setting(self, key: str, default: Optional[str] = None) -> Optional[str]:
+        row = self.fetchone("SELECT value FROM kv_settings WHERE key = ?", (key,))
+        return str(row["value"]) if row else default
+
+    def set_setting(self, key: str, value: str) -> None:
+        self.execute(
+            """
+            INSERT INTO kv_settings(key, value, updated_at)
+            VALUES (?, ?, ?)
+            ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at
+            """,
+            (key, str(value), self._now()),
         )

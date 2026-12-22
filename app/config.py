@@ -27,8 +27,13 @@ class Settings(BaseSettings):
     admin_user: str = ""
     admin_password: str = ""
 
-    # Minutes without uplink before device is marked offline in the UI
+    # Minutes without uplink before passive/unknown device is marked offline
     offline_timeout_min: int = 10
+
+    # CT-Remote/1 presence tracking mode: auto | birth_lwt | emqx_sys | passive
+    presence_mode: str = "auto"
+    # Optional Broker native presence (EMQX $SYS/brokers/+/clients/+/connected|disconnected)
+    emqx_sys_enable: bool = False
 
     @property
     def db_path(self) -> Path:
