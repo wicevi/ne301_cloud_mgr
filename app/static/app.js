@@ -124,6 +124,10 @@
     firmware: [],
     commands: [],
     latestOtaCmd: null,
+    otaUrl: '',
+    otaUrlType: 'app',
+    otaUrlVersion: '',
+    otaUrlProbe: null,
     events: [],
     imageCount: 0,
     galleryAnnotated: true,
@@ -1704,46 +1708,139 @@
       : '<p class="font-body text-body-sm text-light-on-surface-variant py-gutter-lg text-center border border-dashed border-light-outline-variant rounded-sm">尚未上传固件包</p>';
   }
 
+  function guessOtaMetaFromUrl(rawUrl) {
+    const clean = String(rawUrl || '').trim().split('?')[0].split('#')[0];
+    const name = clean.slice(clean.lastIndexOf('/') + 1).toLowerCase();
+    let type = null;
+    if (name.includes('fsbl')) type = 'fsbl';
+    else if (name.includes('wifi')) type = 'wifi';
+    else if (name.includes('web')) type = 'web';
+    else if (name.includes('ai_1') || name.includes('model1')) type = 'ai_1';
+    else if (name.includes('ai_2') || name.includes('model2') || name.includes('model')) type = 'ai_2';
+    else if (name.includes('app')) type = 'app';
+    const vm = name.match(/v(\d+\.\d+\.\d+(?:\.\d+)?)/i);
+    return { type, version: vm ? vm[1] : null };
+  }
+
+  function renderOtaUrlProbeResult() {
+    const p = state.otaUrlProbe;
+    if (!p) return '';
+    if (!p.reachable) {
+      return `
+        <div class="p-gutter-sm rounded-xs border border-light-error/40 bg-light-error-container text-light-on-error-container text-body-sm">
+          <p class="font-label text-label-md">链接探测失败</p>
+          <p class="mt-0.5 break-all">${escapeHtml(p.error || '无法访问该链接')}</p>
+        </div>`;
+    }
+    const tone = p.ok
+      ? 'border-success/30 bg-success-container text-on-success-container'
+      : 'border-warning/40 bg-warning-container text-on-warning-container';
+    const badges = [
+      p.http_status ? `HTTP ${p.http_status}` : null,
+      p.size_bytes != null ? `大小 ${(p.size_bytes / 1024 / 1024).toFixed(2)} MB` : null,
+      p.detected_firmware_type ? `包头类型: ${p.detected_firmware_type}` : null,
+      p.detected_version ? `包头版本: v${p.detected_version}` : null,
+      p.redirect_count ? `重定向 ${p.redirect_count} 次 → ${p.final_host || ''}` : (p.final_host ? `主机: ${p.final_host}` : null),
+    ].filter(Boolean);
+    const warns = Array.isArray(p.warnings) ? p.warnings : [];
+    return `
+      <div class="p-gutter-sm rounded-xs border ${tone} text-body-sm flex flex-col gap-1.5">
+        <p class="font-label text-label-md">${p.ok ? '免登录直连有效 · 已识别 NE301 OTAU 固件包头' : '链接可达，但未识别到有效 OTAU 包头'}</p>
+        <div class="flex flex-wrap gap-1.5">
+          ${badges.map((b) => `<span class="px-1.5 py-0.5 rounded-xs bg-black/5 font-mono text-mono-sm">${escapeHtml(b)}</span>`).join('')}
+        </div>
+        ${warns.length ? `<ul class="list-disc pl-4 space-y-0.5 text-label-sm">${warns.map((w) => `<li>${escapeHtml(w)}</li>`).join('')}</ul>` : ''}
+      </div>`;
+  }
+
   function renderOtaPanel() {
     const d = currentDevice();
     const panel = $('workspace-tab-panels');
     if (!d || !panel) return;
 
+    const fwTypeOpts = (selected) => ['app', 'web', 'fsbl', 'wifi', 'ai_1', 'ai_2']
+      .map((t) => `<option value="${t}" ${t === selected ? 'selected' : ''}>${t}</option>`).join('');
+
     panel.innerHTML = `
       <div id="ota-banner-region">${renderOtaBannerInner()}</div>
-      <section class="p-gutter-lg rounded-sm bg-light-surface-container-lowest border border-light-outline-variant flex flex-col gap-gutter-md mb-gutter-lg">
-        <h2 class="font-headline text-title-lg text-light-on-surface">上传固件包</h2>
-        <div class="grid grid-cols-1 sm:grid-cols-2 gap-gutter-md">
-          <label class="flex flex-col gap-1 font-label text-label-sm text-light-on-surface-variant">类型
-            <select id="fw-type" class="rounded-xs border border-light-outline-variant bg-light-surface text-body-sm py-2">
-              ${['app', 'web', 'fsbl', 'wifi', 'ai_1', 'ai_2'].map((t) => `<option value="${t}">${t}</option>`).join('')}
-            </select>
-          </label>
-          <label class="flex flex-col gap-1 font-label text-label-sm text-light-on-surface-variant">版本备注
-            <input id="fw-version" class="rounded-xs border border-light-outline-variant bg-light-surface text-body-sm py-2 px-2" placeholder="可选">
-          </label>
-          <label class="flex flex-col gap-1 font-label text-label-sm text-light-on-surface-variant sm:col-span-2">备注
-            <input id="fw-notes" class="rounded-xs border border-light-outline-variant bg-light-surface text-body-sm py-2 px-2" placeholder="可选">
-          </label>
-          <label class="flex flex-col gap-1 font-label text-label-sm text-light-on-surface-variant sm:col-span-2">固件文件
-            <input type="file" id="fw-file" class="text-body-sm">
-          </label>
-        </div>
-        <div class="flex flex-wrap items-center gap-gutter-sm">
-          <button type="button" id="btn-fw-upload" class="inline-flex items-center px-gutter-md py-gutter-sm rounded-xs bg-light-primary text-light-on-primary border border-light-primary font-label text-label-lg">上传固件</button>
-        </div>
-        <p class="font-body text-body-sm text-light-on-surface-variant">仅上传到云端固件库，不会下发到设备。</p>
-      </section>
+      <div class="mb-gutter-md px-gutter-md py-gutter-sm rounded-sm bg-light-surface-container-low border border-light-outline-variant flex flex-wrap items-center justify-between gap-gutter-sm">
+        <p class="font-body text-body-sm text-light-on-surface-variant">支持<strong>直接下发远程链接（HTTP / HTTPS）</strong>或<strong>上传到云端固件库再下发</strong>，两者共用下方策略</p>
+        <label class="flex items-center gap-gutter-sm font-label text-label-sm text-light-on-surface-variant shrink-0">
+          本次策略
+          <select id="dispatch-override-ota-select" class="dispatch-select rounded-xs border border-light-outline-variant bg-light-surface text-body-sm">${dispatchSelectOptions(d)}</select>
+        </label>
+      </div>
+      <div class="grid grid-cols-1 xl:grid-cols-2 gap-gutter-lg mb-gutter-lg">
+        <section class="p-gutter-lg rounded-sm bg-light-surface-container-lowest border border-light-outline-variant flex flex-col gap-gutter-md">
+          <div class="flex items-center gap-gutter-sm">
+            <span class="material-symbols-outlined text-title-lg text-light-primary" aria-hidden="true">link</span>
+            <div>
+              <h2 class="font-headline text-title-lg text-light-on-surface">按链接直接 OTA</h2>
+              <p class="font-body text-body-sm text-light-on-surface-variant">免上传文件，直接下发 GitHub Releases / CDN / 对象存储下载地址</p>
+            </div>
+          </div>
+          <div class="grid grid-cols-1 sm:grid-cols-2 gap-gutter-md">
+            <label class="flex flex-col gap-1 font-label text-label-sm text-light-on-surface-variant sm:col-span-2">固件下载链接（HTTP / HTTPS）
+              <input id="ota-url-input" type="url" value="${escapeHtml(state.otaUrl)}" class="rounded-xs border border-light-outline-variant bg-light-surface font-mono text-mono-sm py-2 px-2.5" placeholder="https://github.com/.../releases/download/.../firmware_pkg.bin">
+            </label>
+            <label class="flex flex-col gap-1 font-label text-label-sm text-light-on-surface-variant">固件类型
+              <select id="ota-url-type" class="rounded-xs border border-light-outline-variant bg-light-surface text-body-sm py-2">
+                ${fwTypeOpts(state.otaUrlType || 'app')}
+              </select>
+            </label>
+            <label class="flex flex-col gap-1 font-label text-label-sm text-light-on-surface-variant">版本标注
+              <input id="ota-url-version" value="${escapeHtml(state.otaUrlVersion)}" class="rounded-xs border border-light-outline-variant bg-light-surface text-body-sm py-2 px-2.5" placeholder="可选，检测链接可自动读取">
+            </label>
+          </div>
+          <div class="flex flex-wrap items-center gap-gutter-sm">
+            <button type="button" id="btn-ota-url-probe" class="inline-flex items-center gap-1 px-gutter-md py-gutter-sm rounded-xs border border-light-outline-variant bg-light-surface-container-low hover:bg-light-surface-container text-light-on-surface font-label text-label-md">
+              <span class="material-symbols-outlined text-title-md" aria-hidden="true">travel_explore</span>
+              检测链接
+            </button>
+            <button type="button" id="btn-ota-url-send" class="inline-flex items-center gap-1 px-gutter-md py-gutter-sm rounded-xs bg-light-primary text-light-on-primary border border-light-primary hover:bg-light-primary-container font-label text-label-lg">
+              <span class="material-symbols-outlined text-title-md" aria-hidden="true">system_update_alt</span>
+              下发链接 OTA
+            </button>
+          </div>
+          <div id="ota-url-probe-region">${renderOtaUrlProbeResult()}</div>
+        </section>
+
+        <section class="p-gutter-lg rounded-sm bg-light-surface-container-lowest border border-light-outline-variant flex flex-col gap-gutter-md">
+          <div class="flex items-center gap-gutter-sm">
+            <span class="material-symbols-outlined text-title-lg text-light-secondary" aria-hidden="true">upload_file</span>
+            <div>
+              <h2 class="font-headline text-title-lg text-light-on-surface">上传固件包</h2>
+              <p class="font-body text-body-sm text-light-on-surface-variant">上传到云端固件库托管，供下方列表随时一键 OTA</p>
+            </div>
+          </div>
+          <div class="grid grid-cols-1 sm:grid-cols-2 gap-gutter-md">
+            <label class="flex flex-col gap-1 font-label text-label-sm text-light-on-surface-variant">类型
+              <select id="fw-type" class="rounded-xs border border-light-outline-variant bg-light-surface text-body-sm py-2">
+                ${fwTypeOpts('app')}
+              </select>
+            </label>
+            <label class="flex flex-col gap-1 font-label text-label-sm text-light-on-surface-variant">版本备注
+              <input id="fw-version" class="rounded-xs border border-light-outline-variant bg-light-surface text-body-sm py-2 px-2.5" placeholder="可选">
+            </label>
+            <label class="flex flex-col gap-1 font-label text-label-sm text-light-on-surface-variant sm:col-span-2">备注
+              <input id="fw-notes" class="rounded-xs border border-light-outline-variant bg-light-surface text-body-sm py-2 px-2.5" placeholder="可选">
+            </label>
+            <label class="flex flex-col gap-1 font-label text-label-sm text-light-on-surface-variant sm:col-span-2">固件文件
+              <input type="file" id="fw-file" class="text-body-sm">
+            </label>
+          </div>
+          <div class="flex flex-wrap items-center gap-gutter-sm">
+            <button type="button" id="btn-fw-upload" class="inline-flex items-center px-gutter-md py-gutter-sm rounded-xs bg-light-primary text-light-on-primary border border-light-primary hover:bg-light-primary-container font-label text-label-lg">上传固件</button>
+          </div>
+          <p class="font-body text-body-sm text-light-on-surface-variant">仅上传到云端固件库，不会自动下发到设备。</p>
+        </section>
+      </div>
       <section class="flex flex-col gap-gutter-md">
         <header class="flex flex-wrap items-center justify-between gap-gutter-sm">
           <div>
-            <h2 class="font-headline text-title-lg text-light-on-surface">固件库</h2>
-            <p class="font-body text-body-sm text-light-on-surface-variant">选择下发策略后，点「一键 OTA」才会向设备发指令</p>
+            <h2 class="font-headline text-title-lg text-light-on-surface">云端固件库</h2>
+            <p class="font-body text-body-sm text-light-on-surface-variant">已托管在服务器的固件包，点「一键 OTA」向当前设备下发</p>
           </div>
-          <label class="flex items-center gap-gutter-sm font-label text-label-sm text-light-on-surface-variant">
-            本次策略
-            <select id="dispatch-override-ota-select" class="dispatch-select rounded-xs border border-light-outline-variant bg-light-surface text-body-sm">${dispatchSelectOptions(d)}</select>
-          </label>
         </header>
         <div id="fw-list-region" class="flex flex-col gap-gutter-md">${renderFirmwareListInner()}</div>
       </section>`;
@@ -2791,6 +2888,105 @@
     }, { button: btn });
   }
 
+  async function probeOtaUrl(btn) {
+    const url = ($('ota-url-input')?.value || state.otaUrl || '').trim();
+    if (!url) {
+      notify('请先输入固件下载链接', { variant: 'error' });
+      return;
+    }
+    state.otaUrl = url;
+    await runAction('ota-probe', async () => {
+      try {
+        const res = await api('/api/ota/probe-url', { method: 'POST', body: { url } });
+        state.otaUrlProbe = res;
+        if (res.detected_firmware_type) {
+          state.otaUrlType = res.detected_firmware_type;
+          const sel = $('ota-url-type');
+          if (sel) sel.value = res.detected_firmware_type;
+        }
+        if (res.detected_version) {
+          state.otaUrlVersion = res.detected_version;
+          const ver = $('ota-url-version');
+          if (ver) ver.value = res.detected_version;
+        }
+        const region = $('ota-url-probe-region');
+        if (region) region.innerHTML = renderOtaUrlProbeResult();
+        if (res.ok) {
+          notify('链接探测通过：可免登录下载且 OTAU 包头有效', { variant: 'success' });
+        } else if (res.reachable) {
+          notify('链接可访问，但未检测到有效 OTAU 包头，请核对下载地址', { variant: 'warning' });
+        } else {
+          notify(`链接探测失败：${res.error || '不可达'}`, { variant: 'error' });
+        }
+      } catch (e) {
+        notify(e.message, { variant: 'error' });
+      }
+    }, { button: btn });
+  }
+
+  async function otaSendByUrl(btn) {
+    if (!state.selected) {
+      notify('请先在左侧选择设备', { variant: 'error' });
+      return;
+    }
+    const url = ($('ota-url-input')?.value || state.otaUrl || '').trim();
+    if (!url || (!url.startsWith('http://') && !url.startsWith('https://'))) {
+      notify('请输入以 http:// 或 https:// 开头的完整固件下载链接', { variant: 'error' });
+      return;
+    }
+    const fwType = ($('ota-url-type')?.value || state.otaUrlType || 'app').trim();
+    const version = ($('ota-url-version')?.value || state.otaUrlVersion || '').trim();
+    state.otaUrl = url;
+    state.otaUrlType = fwType;
+    state.otaUrlVersion = version;
+
+    const d = currentDevice();
+    const mode = readDispatchFromPanel('dispatch-override-ota-select');
+    const probeWarn = state.otaUrlProbe && !state.otaUrlProbe.ok
+      ? '\n\n注意：最近一次链接探测未检测到有效 OTAU 包头，请确认该链接确实指向固件包！'
+      : '';
+    const ok = await confirmDialog({
+      title: '按链接下发固件 OTA',
+      message: `确认向设备「${d?.name || state.selected}」直接下发远程链接进行 OTA 升级？设备将直接访问该链接下载并在校验通过后重启。${probeWarn}`,
+      variant: 'primary',
+      icon: 'system_update_alt',
+      badges: [
+        `类型: ${fwType}`,
+        version ? `版本: ${version}` : null,
+        `策略: ${dispatchLabel(mode || d?.dispatch_mode || 'auto')}`,
+      ],
+      code: url,
+      confirmText: '开始 OTA',
+    });
+    if (!ok) return;
+
+    const body = { url, firmware_type: fwType };
+    if (version) body.version = version;
+    applyDispatchToBody(body, mode);
+
+    await runAction('ota-url-send', async () => {
+      try {
+        const r = await withRetainOverwriteConfirm(body, (b) =>
+          api(`/api/devices/${state.selected}/ota`, { method: 'POST', body: b }));
+        if (!r) {
+          await Promise.all([loadCommands(), loadLatestOtaCmd()]);
+          if (state.tab === 'ota') updateOtaBannerInPlace();
+          else renderWorkspace();
+          return;
+        }
+        notify('链接 OTA 指令已发送。无需重复点击；进度见上方进度条与指令历史', {
+          variant: 'success',
+          durationMs: 8000,
+        });
+        await Promise.all([loadCommands(), loadLatestOtaCmd()]);
+        if (state.tab === 'ota') updateOtaBannerInPlace();
+        else renderWorkspace();
+      } catch (e) {
+        notify(e.message, { variant: 'error' });
+      }
+    }, { button: btn });
+  }
+
   async function otaSend(fwId, fwType, btn) {
     if (!state.selected) {
       notify('请先在左侧选择设备', { variant: 'error' });
@@ -3555,6 +3751,10 @@
 
       const fwUpload = ev.target.closest('#btn-fw-upload');
       if (fwUpload) uploadFirmware(fwUpload);
+      const otaProbeBtn = ev.target.closest('#btn-ota-url-probe');
+      if (otaProbeBtn) probeOtaUrl(otaProbeBtn);
+      const otaUrlSendBtn = ev.target.closest('#btn-ota-url-send');
+      if (otaUrlSendBtn) otaSendByUrl(otaUrlSendBtn);
       const otaBtn = ev.target.closest('.ota-send');
       if (otaBtn) otaSend(otaBtn.getAttribute('data-fw-id'), otaBtn.getAttribute('data-fw-type'), otaBtn);
       const delFw = ev.target.closest('.ota-delete');
@@ -3580,6 +3780,24 @@
         cmdSearchTimer = setTimeout(() => {
           loadCommands(1).then((ok) => ok && updateCommandsRegion()).catch((e) => notify(e.message, { variant: 'error' }));
         }, 260);
+      } else if (ev.target.id === 'ota-url-input') {
+        state.otaUrl = ev.target.value;
+        state.otaUrlProbe = null;
+        const region = $('ota-url-probe-region');
+        if (region) region.innerHTML = '';
+        const guess = guessOtaMetaFromUrl(ev.target.value);
+        if (guess.type) {
+          state.otaUrlType = guess.type;
+          const sel = $('ota-url-type');
+          if (sel) sel.value = guess.type;
+        }
+        if (guess.version) {
+          state.otaUrlVersion = guess.version;
+          const ver = $('ota-url-version');
+          if (ver) ver.value = guess.version;
+        }
+      } else if (ev.target.id === 'ota-url-version') {
+        state.otaUrlVersion = ev.target.value;
       } else if (ev.target.id === 'event-filter-q') {
         state.eventFilterQuery = ev.target.value;
         clearTimeout(eventSearchTimer);
@@ -3599,6 +3817,8 @@
         }
       } else if (ev.target.id === 'ttl-override') {
         state.sessionTtl = ev.target.value;
+      } else if (ev.target.id === 'ota-url-type') {
+        state.otaUrlType = ev.target.value;
       } else if (ev.target.id === 'config-sections-select') {
         state.configSectionPreset = ev.target.value;
       } else if (ev.target.id === 'qm-mode-select') {

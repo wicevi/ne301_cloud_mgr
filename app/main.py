@@ -2,15 +2,20 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import ipaddress
 import json
 import logging
 import os
 import re
 import secrets
 import shutil
+import socket
 import struct
 import tempfile
 import time
+import urllib.error
+import urllib.parse
+import urllib.request
 import uuid
 import zipfile
 from contextlib import asynccontextmanager
@@ -57,6 +62,8 @@ _sse_loop: Optional[asyncio.AbstractEventLoop] = None
 _export_sem = asyncio.Semaphore(2)
 _MAX_EXPORT_BYTES = 512 * 1024 * 1024  # 512 MB cap per ZIP export
 _MAX_FIRMWARE_BYTES = 128 * 1024 * 1024  # 128 MB cap per firmware upload
+_MAX_OTA_URL_LEN = 1024
+_VALID_OTA_FW_TYPES = ("app", "web", "fsbl", "wifi", "ai_1", "ai_2")
 security = HTTPBasic(auto_error=False)
 
 
@@ -104,6 +111,152 @@ def _parse_ne301_ota_header(head: bytes) -> tuple[Optional[str], Optional[str]]:
     build = build_lo + (build_hi << 8)
     version = f"{major}.{minor}.{patch}.{build}" if (major or minor or patch or build) else None
     return fw_type, version
+
+
+def _validate_ota_url(raw_url: str) -> str:
+    url = (raw_url or "").strip()
+    if not url:
+        raise HTTPException(400, "固件下载链接不能为空")
+    if len(url) > _MAX_OTA_URL_LEN:
+        raise HTTPException(400, f"链接长度超出上限（最大 {_MAX_OTA_URL_LEN} 字符）")
+    if any(c.isspace() or ord(c) < 0x20 for c in url):
+        raise HTTPException(400, "链接不能包含空格或控制字符")
+    parsed = urllib.parse.urlparse(url)
+    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+        raise HTTPException(400, "仅支持 http:// 或 https:// 完整下载链接")
+    return url
+
+
+def _check_probe_host_safe(hostname: str) -> None:
+    """Reject loopback / link-local (e.g. cloud IMDS 169.254.169.254) / unspecified hosts."""
+    try:
+        infos = socket.getaddrinfo(hostname, None)
+    except OSError as exc:
+        raise ValueError(f"域名解析失败: {hostname} ({exc})") from exc
+    if not infos:
+        raise ValueError(f"域名无解析记录: {hostname}")
+    for info in infos:
+        ip_str = info[4][0]
+        try:
+            ip_obj = ipaddress.ip_address(ip_str)
+        except ValueError:
+            continue
+        if (
+            ip_obj.is_loopback
+            or ip_obj.is_link_local
+            or ip_obj.is_unspecified
+            or ip_obj.is_multicast
+        ):
+            raise ValueError(f"禁止探测本机或链路本地地址: {hostname} ({ip_str})")
+
+
+def _probe_ota_url_sync(url: str) -> dict[str, Any]:
+    parsed0 = urllib.parse.urlparse(url)
+    redirects: list[dict[str, Any]] = []
+    try:
+        _check_probe_host_safe(parsed0.hostname or "")
+    except ValueError as exc:
+        return {
+            "ok": False,
+            "reachable": False,
+            "http_status": None,
+            "error": str(exc),
+            "redirect_count": 0,
+            "redirects": [],
+        }
+
+    class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self, req, fp, code, msg, headers, newurl):
+            if len(redirects) >= 5:
+                raise ValueError("重定向次数过多（超过 5 次）")
+            old_p = urllib.parse.urlparse(req.full_url)
+            new_p = urllib.parse.urlparse(newurl)
+            if new_p.scheme not in ("http", "https") or not new_p.hostname:
+                raise ValueError("重定向目标 URL 非法")
+            if old_p.scheme == "https" and new_p.scheme == "http":
+                raise ValueError("拒绝从 HTTPS 降级重定向到 HTTP")
+            _check_probe_host_safe(new_p.hostname)
+            redirects.append(
+                {
+                    "status": int(code),
+                    "host": new_p.hostname,
+                    "url_len": len(newurl),
+                }
+            )
+            return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+    opener = urllib.request.build_opener(_SafeRedirectHandler())
+    req = urllib.request.Request(
+        url,
+        headers={
+            "User-Agent": "NE301-CloudMgr-Probe/1.0",
+            "Range": "bytes=0-1023",
+        },
+        method="GET",
+    )
+    try:
+        with opener.open(req, timeout=15) as resp:
+            head = resp.read(1024)
+            http_status = int(resp.status)
+            final_url = resp.geturl()
+            content_type = resp.headers.get("Content-Type") or ""
+            content_range = resp.headers.get("Content-Range") or ""
+            content_len = resp.headers.get("Content-Length") or ""
+    except urllib.error.HTTPError as exc:
+        return {
+            "ok": False,
+            "reachable": False,
+            "http_status": int(exc.code),
+            "error": f"HTTP {exc.code} {exc.reason}",
+            "redirect_count": len(redirects),
+            "redirects": redirects,
+        }
+    except Exception as exc:
+        return {
+            "ok": False,
+            "reachable": False,
+            "http_status": None,
+            "error": str(exc),
+            "redirect_count": len(redirects),
+            "redirects": redirects,
+        }
+
+    size_bytes: Optional[int] = None
+    m_range = re.search(r"/(\d+)\s*$", content_range)
+    if m_range:
+        size_bytes = int(m_range.group(1))
+    elif http_status == 200 and content_len.isdigit():
+        size_bytes = int(content_len)
+
+    det_type, det_ver = _parse_ne301_ota_header(head)
+    valid_ota = bool(
+        len(head) >= 4 and struct.unpack_from("<I", head, 0x00)[0] == 0x4F544155
+    )
+    warnings: list[str] = []
+    if not valid_ota:
+        warnings.append(
+            "未检测到 NE301 OTAU 包头（可能指向了网页/登录页或非打包固件，请确认使用直链下载地址）"
+        )
+    if redirects:
+        warnings.append(
+            f"检测到 {len(redirects)} 次重定向（目标域名 {redirects[-1]['host']}，要求设备固件支持 HTTP 3xx 跳转）"
+        )
+
+    final_p = urllib.parse.urlparse(final_url)
+    return {
+        "ok": valid_ota,
+        "reachable": True,
+        "http_status": http_status,
+        "final_host": final_p.hostname,
+        "redirect_count": len(redirects),
+        "redirects": redirects,
+        "content_type": content_type,
+        "size_bytes": size_bytes,
+        "valid_ota_header": valid_ota,
+        "detected_firmware_type": det_type,
+        "detected_version": det_ver,
+        "warnings": warnings,
+    }
 
 
 @asynccontextmanager
@@ -245,12 +398,18 @@ class CommandRequest(BaseModel):
 
 
 class OtaRequest(BaseModel):
-    firmware_id: str
+    firmware_id: Optional[str] = None
+    url: Optional[str] = None
     firmware_type: Optional[str] = None
+    version: Optional[str] = None
     dispatch_mode: Optional[str] = None
     retain: Optional[bool] = None
     ttl_s: Optional[int] = None
     confirm_overwrite: bool = False
+
+
+class OtaProbeRequest(BaseModel):
+    url: str
 
 
 class ConfigPushRequest(BaseModel):
@@ -791,16 +950,42 @@ async def push_device_config(
     return {"command": row}
 
 
+@app.post("/api/ota/probe-url")
+async def probe_ota_url(body: OtaProbeRequest, _: Any = Depends(require_auth)):
+    url = _validate_ota_url(body.url)
+    return await asyncio.to_thread(_probe_ota_url_sync, url)
+
+
 @app.post("/api/devices/{device_id}/ota")
 async def ota_device(device_id: str, body: OtaRequest, _: Any = Depends(require_auth)):
-    fw = db.get_firmware(body.firmware_id)
-    if not fw:
-        raise HTTPException(404, "firmware not found")
-    fw_type = body.firmware_type or fw.get("firmware_type") or "app"
-    url = f"{settings.public_base_url.rstrip('/')}/api/firmware/{fw['id']}/download"
+    has_fw = bool(body.firmware_id and body.firmware_id.strip())
+    has_url = bool(body.url and body.url.strip())
+    if has_fw and has_url:
+        raise HTTPException(400, "firmware_id 与 url 不能同时指定")
+    if not has_fw and not has_url:
+        raise HTTPException(400, "请提供 firmware_id 或下载链接 url")
+
+    fw: Optional[dict[str, Any]] = None
+    if has_fw:
+        fw = db.get_firmware(body.firmware_id.strip())
+        if not fw:
+            raise HTTPException(404, "firmware not found")
+        fw_type = (body.firmware_type or fw.get("firmware_type") or "app").strip().lower()
+        url = f"{settings.public_base_url.rstrip('/')}/api/firmware/{fw['id']}/download"
+        version = (body.version or fw.get("version") or "").strip()
+    else:
+        url = _validate_ota_url(body.url or "")
+        fw_type = (body.firmware_type or "app").strip().lower()
+        version = (body.version or "").strip()
+
+    if fw_type not in _VALID_OTA_FW_TYPES:
+        raise HTTPException(
+            400, f"不支持的 firmware_type: {fw_type}（允许: {', '.join(_VALID_OTA_FW_TYPES)}）"
+        )
+
     ota_params: dict[str, Any] = {"url": url, "firmware_type": fw_type}
-    if fw.get("version"):
-        ota_params["version"] = fw["version"]
+    if version:
+        ota_params["version"] = version[:32]
     try:
         row = bridge.publish_command(
             device_id=device_id,
