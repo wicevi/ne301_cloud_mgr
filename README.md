@@ -47,6 +47,16 @@ export MQTT_BROKER=broker.emqx.io
 docker compose up -d --build
 ```
 
+## 管理员认证与公网安全
+
+- 在 `.env` 中配置 `ADMIN_USER` 与 `ADMIN_PASSWORD` 即可开启登录保护（留空则开放，仅限本机开发）。
+- 启用后：
+  - 浏览器访问 `/` 自动跳转到 `/login` 登录页，验证通过后下发 `HttpOnly; SameSite=Lax` 签名会话 Cookie（顶栏带「退出」按钮，退出或修改密码均会立即吊销旧会话）。
+  - 同 IP 连续 5 次认证失败自动锁定 5 分钟（返回 `429`）。
+  - 默认关闭 `/docs`、`/redoc`、`/openapi.json`（如需本机调试可设 `ENABLE_DOCS=true`）；未登录访问 `/api/health` 仅返回 `{"ok": true}`。
+  - 脚本/CLI 仍兼容 `Authorization: Basic ...` 请求头。
+  - 设备 OTA 拉包端点 `GET /api/firmware/{id}/download` 保持免鉴权直连。
+
 ## 配置 API 摘要
 
 - `GET  /api/devices/{id}/config` — 读服务器缓存

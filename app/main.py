@@ -34,11 +34,24 @@ from fastapi import (
     Request,
     UploadFile,
 )
-from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, StreamingResponse
-from fastapi.security import HTTPBasic, HTTPBasicCredentials
+from fastapi.responses import (
+    FileResponse,
+    HTMLResponse,
+    JSONResponse,
+    RedirectResponse,
+    StreamingResponse,
+)
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
+from .auth import (
+    SESSION_COOKIE_NAME,
+    auth_enabled,
+    auth_manager,
+    client_ip,
+    effective_admin_user,
+    is_https_request,
+)
 from .config import settings
 from .db import Database
 from .image_store import draw_ai_overlay
@@ -64,7 +77,6 @@ _MAX_EXPORT_BYTES = 512 * 1024 * 1024  # 512 MB cap per ZIP export
 _MAX_FIRMWARE_BYTES = 128 * 1024 * 1024  # 128 MB cap per firmware upload
 _MAX_OTA_URL_LEN = 1024
 _VALID_OTA_FW_TYPES = ("app", "web", "fsbl", "wifi", "ai_1", "ai_2")
-security = HTTPBasic(auto_error=False)
 
 
 def _enqueue_sse(q: asyncio.Queue, evt: dict[str, Any]) -> None:
@@ -264,6 +276,15 @@ async def lifespan(app: FastAPI):
     global db, bridge, _sse_loop
     settings.ensure_dirs()
     db = Database(settings.db_path)
+    auth_manager.init_secret(db)
+    if settings.admin_user.strip() and not settings.admin_password:
+        log.warning(
+            "ADMIN_USER is set but ADMIN_PASSWORD is empty — authentication is DISABLED!"
+        )
+    elif auth_enabled():
+        log.info("Admin authentication ENABLED (user=%s)", effective_admin_user())
+    else:
+        log.warning("Admin authentication DISABLED (set ADMIN_USER + ADMIN_PASSWORD for public deployments)")
     saved_timeout = db.get_setting("offline_timeout_min")
     if saved_timeout is not None:
         try:
@@ -330,29 +351,75 @@ async def lifespan(app: FastAPI):
     db.close()
 
 
-app = FastAPI(title="NE301 Cloud Manager", version="0.1.0", lifespan=lifespan)
+app = FastAPI(
+    title="NE301 Cloud Manager",
+    version="0.1.0",
+    lifespan=lifespan,
+    docs_url="/docs" if settings.enable_docs else None,
+    redoc_url="/redoc" if settings.enable_docs else None,
+    openapi_url="/openapi.json" if settings.enable_docs else None,
+)
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
+
+
+@app.middleware("http")
+async def security_and_static_guard(request: Request, call_next):
+    path = request.url.path
+    # Never expose raw HTML pages via /static/*; / and /login are the sole entry points.
+    if path in ("/static/index.html", "/static/login.html"):
+        return JSONResponse({"detail": "Not Found"}, status_code=404)
+    # Guard frontend app bundle when auth is enabled so scanners cannot scrape API paths.
+    if path.startswith("/static/") and auth_enabled():
+        ident, retry_after = auth_manager.authenticate_request(request)
+        if retry_after > 0:
+            return JSONResponse(
+                {"detail": f"认证失败次数过多，请 {retry_after} 秒后再试"},
+                status_code=429,
+                headers={"Retry-After": str(retry_after)},
+            )
+        if ident is None:
+            return JSONResponse({"detail": "请先登录管理控制台"}, status_code=401)
+
+    response = await call_next(request)
+    response.headers.setdefault("X-Content-Type-Options", "nosniff")
+    response.headers.setdefault("X-Frame-Options", "DENY")
+    response.headers.setdefault("Referrer-Policy", "same-origin")
+    if (
+        path in ("/", "/login")
+        or (
+            path.startswith("/api/")
+            and not path.endswith("/file")
+            and not path.endswith("/download")
+        )
+    ):
+        response.headers.setdefault("Cache-Control", "no-store")
+    return response
+
+
 app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
 
 
-def require_auth(credentials: Optional[HTTPBasicCredentials] = Depends(security)):
-    if not settings.admin_user:
-        return
-    if credentials is None:
+def require_auth(request: Request) -> dict[str, Any]:
+    ident, retry_after = auth_manager.authenticate_request(request)
+    if retry_after > 0:
         raise HTTPException(
-            status_code=401,
-            detail="Auth required",
-            headers={"WWW-Authenticate": "Basic"},
+            status_code=429,
+            detail=f"认证失败次数过多，请 {retry_after} 秒后再试",
+            headers={"Retry-After": str(retry_after)},
         )
-    ok_user = secrets.compare_digest(credentials.username, settings.admin_user)
-    ok_pass = secrets.compare_digest(credentials.password, settings.admin_password or "")
-    if not (ok_user and ok_pass):
-        raise HTTPException(
-            status_code=401,
-            detail="Invalid credentials",
-            headers={"WWW-Authenticate": "Basic"},
-        )
+    if ident is None:
+        raise HTTPException(status_code=401, detail="请先登录管理控制台")
+    return ident
+
+
+def _safe_next_url(raw: Optional[str]) -> str:
+    val = (raw or "").strip()
+    if not val or not val.startswith("/") or val.startswith("//") or val.startswith("/\\"):
+        return "/"
+    if val.startswith("/login"):
+        return "/"
+    return val
 
 
 # ==================== models ====================
@@ -456,20 +523,114 @@ def _retain_conflict_response(exc: RetainOverwriteNeeded) -> JSONResponse:
     )
 
 
-# ==================== pages ====================
+# ==================== pages & auth ====================
+
+
+class LoginRequest(BaseModel):
+    username: str = Field(..., min_length=1, max_length=128)
+    password: str = Field(..., min_length=1, max_length=256)
+
+
+@app.get("/login", response_class=HTMLResponse)
+async def login_page(request: Request, next: Optional[str] = None):
+    if not auth_enabled():
+        return RedirectResponse(url=_safe_next_url(next), status_code=302)
+    ident, _ = auth_manager.authenticate_request(request)
+    if ident is not None:
+        return RedirectResponse(url=_safe_next_url(next), status_code=302)
+    login_path = STATIC_DIR / "login.html"
+    return HTMLResponse(login_path.read_text(encoding="utf-8"))
 
 
 @app.get("/", response_class=HTMLResponse)
-async def index(_: Any = Depends(require_auth)):
+async def index(request: Request):
+    if auth_enabled():
+        ident, _ = auth_manager.authenticate_request(request)
+        if ident is None:
+            return RedirectResponse(url="/login", status_code=302)
     index_path = STATIC_DIR / "index.html"
     return HTMLResponse(index_path.read_text(encoding="utf-8"))
+
+
+@app.get("/api/auth/me")
+async def auth_me(request: Request):
+    if not auth_enabled():
+        return {"auth_enabled": False, "authenticated": True, "username": None}
+    ident, _ = auth_manager.authenticate_request(request)
+    if ident is None:
+        return {"auth_enabled": True, "authenticated": False, "username": None}
+    return {
+        "auth_enabled": True,
+        "authenticated": True,
+        "username": ident.get("username"),
+    }
+
+
+@app.post("/api/auth/login")
+async def auth_login(body: LoginRequest, request: Request):
+    if not auth_enabled():
+        return {"ok": True, "auth_enabled": False, "username": None}
+    ip = client_ip(request)
+    retry_after = auth_manager.check_rate_limit(ip)
+    if retry_after > 0:
+        raise HTTPException(
+            status_code=429,
+            detail=f"登录失败次数过多，请 {retry_after} 秒后再试",
+            headers={"Retry-After": str(retry_after)},
+        )
+    if not auth_manager.verify_credentials(body.username.strip(), body.password):
+        remaining, lock_s = auth_manager.record_failure(ip)
+        await asyncio.sleep(0.35)
+        log.warning("Failed login attempt from ip=%s user=%r", ip, body.username.strip())
+        if lock_s > 0:
+            raise HTTPException(
+                status_code=429,
+                detail=f"登录失败次数过多，已暂时锁定 {lock_s} 秒",
+                headers={"Retry-After": str(lock_s)},
+            )
+        raise HTTPException(
+            status_code=401,
+            detail=f"用户名或密码错误（还可重试 {remaining} 次）",
+        )
+    auth_manager.clear_failures(ip)
+    user = effective_admin_user()
+    token, ttl = auth_manager.mint_token(user)
+    resp = JSONResponse({"ok": True, "auth_enabled": True, "username": user, "expires_in": ttl})
+    resp.set_cookie(
+        key=SESSION_COOKIE_NAME,
+        value=token,
+        max_age=ttl,
+        httponly=True,
+        samesite="lax",
+        secure=is_https_request(request),
+        path="/",
+    )
+    log.info("Admin login succeeded ip=%s user=%s", ip, user)
+    return resp
+
+
+@app.post("/api/auth/logout")
+async def auth_logout(request: Request):
+    tok = request.cookies.get(SESSION_COOKIE_NAME)
+    if tok:
+        auth_manager.revoke_token(tok)
+    bearer = auth_manager.parse_bearer_header(request.headers.get("authorization"))
+    if bearer:
+        auth_manager.revoke_token(bearer)
+    resp = JSONResponse({"ok": True})
+    resp.delete_cookie(key=SESSION_COOKIE_NAME, path="/")
+    return resp
 
 
 # ==================== system ====================
 
 
 @app.get("/api/health")
-async def health():
+async def health(request: Request):
+    if auth_enabled():
+        ident, _ = auth_manager.authenticate_request(request)
+        if ident is None:
+            return {"ok": True}
     return {
         "ok": True,
         "protocol": "CT-Remote/1",

@@ -87,6 +87,8 @@
   const state = {
     devices: [],
     selected: null,
+    authEnabled: false,
+    authUser: null,
     health: null,
     settingsEditable: false,
     settings: null,
@@ -255,6 +257,9 @@
         let data = null;
         try { data = text ? JSON.parse(text) : null; } catch { data = { detail: text }; }
         if (!res.ok) {
+          if (res.status === 401 && path !== '/api/auth/login') {
+            redirectToLogin();
+          }
           const detail = data && (data.detail || data.message);
           const err = new Error(
             typeof detail === 'string'
@@ -3377,9 +3382,58 @@
     if (txt) txt.textContent = live ? 'SSE 订阅中' : 'SSE 重连中…';
   }
 
+  let _redirectingToLogin = false;
+
+  function redirectToLogin() {
+    if (_redirectingToLogin) return;
+    _redirectingToLogin = true;
+    const next = encodeURIComponent(window.location.pathname + window.location.search);
+    window.location.replace(`/login?next=${next}`);
+  }
+
+  async function loadAuthState() {
+    try {
+      const res = await fetch('/api/auth/me', { cache: 'no-store' });
+      const data = await res.json().catch(() => ({}));
+      state.authEnabled = !!data.auth_enabled;
+      state.authUser = data.username || null;
+      if (state.authEnabled && !data.authenticated) {
+        redirectToLogin();
+        return false;
+      }
+      const grp = $('header-auth-group');
+      const usr = $('header-auth-user');
+      if (grp) grp.classList.toggle('hidden', !state.authEnabled);
+      if (usr && state.authUser) {
+        usr.textContent = state.authUser;
+      }
+      return true;
+    } catch {
+      return true;
+    }
+  }
+
+  async function performLogout() {
+    const ok = await confirmDialog({
+      title: '退出管理控制台',
+      message: '确认退出当前管理员会话？退出后需要重新输入账号密码登录。',
+      confirmText: '退出登录',
+      cancelText: '取消',
+      variant: 'warning',
+      icon: 'logout',
+    });
+    if (!ok) return;
+    try {
+      await fetch('/api/auth/logout', { method: 'POST' });
+    } catch { /* ignore */ }
+    _redirectingToLogin = true;
+    window.location.replace('/login');
+  }
+
   let _sseEverOpened = false;
 
   function connectSSE() {
+    if (_redirectingToLogin) return;
     const es = new EventSource('/api/events/stream');
     es.onopen = () => {
       const wasReconnect = _sseEverOpened && state.sseStatus !== 'live';
@@ -3430,7 +3484,12 @@
       state.sseStatus = 'reconnecting';
       updateSseBadgeInPlace();
       es.close();
-      setTimeout(connectSSE, 3000);
+      if (_redirectingToLogin) return;
+      loadAuthState().then((authed) => {
+        if (authed && !_redirectingToLogin) {
+          setTimeout(connectSSE, 3000);
+        }
+      });
     };
   }
 
@@ -3444,6 +3503,7 @@
 
     $('btn-add-device')?.addEventListener('click', () => openDeviceModal('add'));
     $('btn-settings')?.addEventListener('click', () => openSettingsModal());
+    $('btn-logout')?.addEventListener('click', () => performLogout());
 
     $('modal-device-form')?.addEventListener('submit', submitDeviceForm);
 
@@ -3853,6 +3913,8 @@
 
   async function init() {
     bindEvents();
+    const authed = await loadAuthState();
+    if (!authed) return;
     await refreshHealth();
     await refreshDevices(false, false);
     if (state.selected) await loadTabData();

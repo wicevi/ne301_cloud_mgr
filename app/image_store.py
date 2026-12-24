@@ -60,7 +60,7 @@ def _to_pixels(
     x: float, y: float, w: float, h: float, img_w: int, img_h: int
 ) -> tuple[int, int, int, int]:
     """NE301 OD boxes are normalized top-left x/y + w/h in [0,1]."""
-    if 0 <= x <= 1.5 and 0 <= y <= 1.5 and 0 <= w <= 1.5 and 0 <= h <= 1.5:
+    if -0.5 <= x <= 1.5 and -0.5 <= y <= 1.5 and 0 <= w <= 1.5 and 0 <= h <= 1.5:
         x0 = int(x * img_w)
         y0 = int(y * img_h)
         x1 = int((x + w) * img_w)
@@ -68,6 +68,10 @@ def _to_pixels(
     else:
         x0, y0 = int(x), int(y)
         x1, y1 = int(x + w), int(y + h)
+    x0 = max(0, min(img_w - 1, x0))
+    y0 = max(0, min(img_h - 1, y0))
+    x1 = max(x0, min(img_w - 1, x1))
+    y1 = max(y0, min(img_h - 1, y1))
     return x0, y0, x1, y1
 
 
@@ -94,6 +98,8 @@ def draw_ai_overlay(
         except (TypeError, ValueError):
             continue
         x0, y0, x1, y1 = _to_pixels(x, y, w, h, img.width, img.height)
+        if x1 <= x0 or y1 <= y0:
+            continue
         color = BOX_COLORS[i % len(BOX_COLORS)]
         draw.rectangle([x0, y0, x1, y1], outline=color, width=3)
         label = det.get("class_name") or "obj"

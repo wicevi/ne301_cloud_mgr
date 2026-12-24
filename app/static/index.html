@@ -225,9 +225,16 @@ if (typeof module !== 'undefined') module.exports = globalThis.tailwind.config;
         <span class="material-symbols-outlined text-title-md" aria-hidden="true">add</span>
         <span class="font-label text-label-lg whitespace-nowrap">添加设备</span>
       </button>
-      <button type="button" id="btn-settings" aria-label="系统与 Broker 设置" class="inline-flex items-center justify-center w-9 h-9 rounded-xs bg-light-surface-container-lowest text-light-on-surface-variant border border-light-outline-variant hover:bg-light-surface-container-low hover:text-light-on-surface transition-colors duration-state-change">
+      <button type="button" id="btn-settings" aria-label="系统与 Broker 设置" title="系统与 Broker 设置" class="inline-flex items-center justify-center w-9 h-9 rounded-xs bg-light-surface-container-lowest text-light-on-surface-variant border border-light-outline-variant hover:bg-light-surface-container-low hover:text-light-on-surface transition-colors duration-state-change">
         <span class="material-symbols-outlined text-title-lg" aria-hidden="true">settings</span>
       </button>
+      <div id="header-auth-group" class="hidden flex items-center gap-gutter-xs pl-gutter-sm border-l border-light-outline-variant">
+        <span id="header-auth-user" class="hidden sm:inline-flex items-center gap-1 px-gutter-sm py-1 rounded-xs bg-light-surface-container-low border border-light-outline-variant font-mono text-mono-sm text-light-on-surface-variant" title="当前管理员"></span>
+        <button type="button" id="btn-logout" aria-label="退出登录" title="退出登录" class="inline-flex items-center justify-center gap-1 h-9 px-gutter-sm rounded-xs bg-light-surface-container-lowest text-light-on-surface-variant border border-light-outline-variant hover:bg-light-error-container hover:text-light-on-error-container hover:border-light-error transition-colors duration-state-change">
+          <span class="material-symbols-outlined text-title-md" aria-hidden="true">logout</span>
+          <span class="hidden md:inline font-label text-label-md whitespace-nowrap">退出</span>
+        </button>
+      </div>
     </div>
   </header>
 
@@ -367,6 +374,6 @@ if (typeof module !== 'undefined') module.exports = globalThis.tailwind.config;
 
   <div id="feedback-banner" class="fixed top-16 left-1/2 -translate-x-1/2 z-[60] w-[min(40rem,calc(100vw-2rem))] hidden" data-variant="success" role="status" aria-live="polite"></div>
 
-  <script src="/static/app.js?v=10" defer></script>
+  <script src="/static/app.js?v=11" defer></script>
 </body>
 </html>

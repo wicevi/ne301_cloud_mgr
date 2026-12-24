@@ -1,0 +1,206 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>登录 — NE301 云端管理服务</title>
+  <script src="https://cdn.tailwindcss.com?plugins=forms"></script>
+  <script>
+    globalThis.tailwind = globalThis.tailwind || {};
+    globalThis.tailwind.config = {
+      theme: {
+        extend: {
+          colors: {
+            'light-primary': '#004E9F',
+            'light-on-primary': '#FFFFFF',
+            'light-primary-container': '#0066CC',
+            'light-surface': '#F8F9FF',
+            'light-surface-container-lowest': '#FFFFFF',
+            'light-surface-container-low': '#EFF4FF',
+            'light-on-surface': '#0B1C30',
+            'light-on-surface-variant': '#414753',
+            'light-outline-variant': '#C1C6D5',
+            'light-error': '#BA1A1A',
+            'light-error-container': '#FFDAD6',
+            'light-on-error-container': '#93000A',
+          },
+          fontFamily: {
+            headline: ['"Archivo"', 'system-ui', 'sans-serif'],
+            body: ['"Lato"', 'system-ui', 'sans-serif'],
+            mono: ['"Spline Sans Mono"', 'monospace'],
+          },
+        },
+      },
+    };
+  </script>
+  <link href="https://fonts.googleapis.com/css2?family=Archivo:wght@600;700&amp;family=Lato:wght@400;700&amp;family=Spline+Sans+Mono:wght@400;500&amp;display=swap" rel="stylesheet">
+  <link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=block" rel="stylesheet">
+  <style>
+    .material-symbols-outlined {
+      display: inline-block; width: 1em; height: 1em; line-height: 1 !important;
+      overflow: hidden; white-space: nowrap; vertical-align: middle; pointer-events: none;
+    }
+    body {
+      background-color: #F8F9FF;
+      background-image:
+        radial-gradient(circle at 18% 18%, rgba(0, 78, 159, 0.08), transparent 42%),
+        radial-gradient(circle at 84% 82%, rgba(0, 103, 128, 0.08), transparent 44%);
+    }
+    button[disabled] {
+      opacity: 0.6;
+      cursor: not-allowed;
+    }
+  </style>
+</head>
+<body class="min-h-screen flex flex-col items-center justify-center p-4 font-body text-light-on-surface">
+  <main class="w-full max-w-md">
+    <div class="bg-light-surface-container-lowest border border-light-outline-variant rounded-md shadow-lg overflow-hidden">
+      <div class="px-7 pt-7 pb-5 border-b border-light-outline-variant/70 bg-light-surface-container-low/50">
+        <div class="flex items-center gap-3">
+          <div class="w-10 h-10 rounded bg-light-primary text-light-on-primary flex items-center justify-center shrink-0 shadow-sm">
+            <span class="material-symbols-outlined text-[22px]" aria-hidden="true">videocam</span>
+          </div>
+          <div class="min-w-0">
+            <h1 class="font-headline text-lg font-bold text-light-on-surface leading-tight">NE301 云端管理服务</h1>
+            <p class="text-xs text-light-on-surface-variant mt-0.5">管理员身份认证 · CT-Remote/1 控制台</p>
+          </div>
+        </div>
+      </div>
+
+      <form id="login-form" class="p-7 flex flex-col gap-5" autocomplete="on">
+        <div id="login-error" class="hidden rounded px-3.5 py-2.5 text-sm border border-light-error bg-light-error-container text-light-on-error-container flex items-start gap-2" role="alert">
+          <span class="material-symbols-outlined text-[18px] mt-0.5 shrink-0" aria-hidden="true">error</span>
+          <span id="login-error-text" class="leading-snug"></span>
+        </div>
+
+        <div class="flex flex-col gap-1.5">
+          <label for="username" class="text-xs font-bold text-light-on-surface-variant tracking-wide">管理员账号</label>
+          <div class="relative">
+            <span class="material-symbols-outlined text-[18px] text-light-on-surface-variant absolute left-3 top-1/2 -translate-y-1/2" aria-hidden="true">person</span>
+            <input
+              id="username"
+              name="username"
+              type="text"
+              required
+              autofocus
+              autocomplete="username"
+              placeholder="请输入用户名"
+              class="w-full pl-9 pr-3 py-2.5 rounded border border-light-outline-variant bg-light-surface text-sm text-light-on-surface placeholder:text-light-on-surface-variant/70 focus:border-light-primary focus:ring-1 focus:ring-light-primary"
+            >
+          </div>
+        </div>
+
+        <div class="flex flex-col gap-1.5">
+          <label for="password" class="text-xs font-bold text-light-on-surface-variant tracking-wide">管理密码</label>
+          <div class="relative">
+            <span class="material-symbols-outlined text-[18px] text-light-on-surface-variant absolute left-3 top-1/2 -translate-y-1/2" aria-hidden="true">lock</span>
+            <input
+              id="password"
+              name="password"
+              type="password"
+              required
+              autocomplete="current-password"
+              placeholder="请输入管理密码"
+              class="w-full pl-9 pr-10 py-2.5 rounded border border-light-outline-variant bg-light-surface text-sm text-light-on-surface placeholder:text-light-on-surface-variant/70 focus:border-light-primary focus:ring-1 focus:ring-light-primary"
+            >
+            <button
+              id="toggle-pwd"
+              type="button"
+              tabindex="-1"
+              aria-label="显示或隐藏密码"
+              class="absolute right-2.5 top-1/2 -translate-y-1/2 inline-flex items-center justify-center w-7 h-7 rounded text-light-on-surface-variant hover:bg-light-surface-container-low"
+            >
+              <span id="toggle-pwd-icon" class="material-symbols-outlined text-[18px]" aria-hidden="true">visibility</span>
+            </button>
+          </div>
+        </div>
+
+        <button
+          id="btn-submit"
+          type="submit"
+          class="w-full h-10 rounded bg-light-primary hover:bg-light-primary-container text-light-on-primary font-bold text-sm inline-flex items-center justify-center gap-2 transition-colors shadow-sm mt-1"
+        >
+          <span class="material-symbols-outlined text-[18px]" aria-hidden="true">login</span>
+          <span id="btn-submit-label">登录控制台</span>
+        </button>
+
+        <p class="text-[11px] text-light-on-surface-variant/80 text-center leading-relaxed">
+          使用 HttpOnly 签名会话 Cookie 保持登录状态，连续 5 次密码错误将暂时锁定。
+        </p>
+      </form>
+    </div>
+  </main>
+
+  <script>
+    (function () {
+      'use strict';
+      const form = document.getElementById('login-form');
+      const userInput = document.getElementById('username');
+      const pwdInput = document.getElementById('password');
+      const errBox = document.getElementById('login-error');
+      const errText = document.getElementById('login-error-text');
+      const submitBtn = document.getElementById('btn-submit');
+      const submitLabel = document.getElementById('btn-submit-label');
+      const toggleBtn = document.getElementById('toggle-pwd');
+      const toggleIcon = document.getElementById('toggle-pwd-icon');
+
+      toggleBtn.addEventListener('click', () => {
+        const show = pwdInput.type === 'password';
+        pwdInput.type = show ? 'text' : 'password';
+        toggleIcon.textContent = show ? 'visibility_off' : 'visibility';
+        pwdInput.focus();
+      });
+
+      function showError(msg) {
+        errText.textContent = msg || '登录失败，请重试';
+        errBox.classList.remove('hidden');
+      }
+
+      function clearError() {
+        errBox.classList.add('hidden');
+        errText.textContent = '';
+      }
+
+      function safeNext() {
+        const p = new URLSearchParams(window.location.search).get('next') || '/';
+        if (!p.startsWith('/') || p.startsWith('//') || p.startsWith('/\\') || p.startsWith('/login')) {
+          return '/';
+        }
+        return p;
+      }
+
+      form.addEventListener('submit', async (ev) => {
+        ev.preventDefault();
+        clearError();
+        const username = userInput.value.trim();
+        const password = pwdInput.value;
+        if (!username || !password) {
+          showError('请输入用户名和密码');
+          return;
+        }
+        submitBtn.disabled = true;
+        submitLabel.textContent = '验证中…';
+        try {
+          const res = await fetch('/api/auth/login', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ username, password }),
+          });
+          const data = await res.json().catch(() => ({}));
+          if (!res.ok) {
+            showError(data.detail || '用户名或密码错误');
+            pwdInput.select();
+            return;
+          }
+          window.location.replace(safeNext());
+        } catch (err) {
+          showError('网络异常，无法连接管理服务，请稍后重试');
+        } finally {
+          submitBtn.disabled = false;
+          submitLabel.textContent = '登录控制台';
+        }
+      });
+    })();
+  </script>
+</body>
+</html>

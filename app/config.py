@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+from typing import Optional
 
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
@@ -26,6 +27,14 @@ class Settings(BaseSettings):
 
     admin_user: str = ""
     admin_password: str = ""
+    # HMAC secret for signed HttpOnly session cookies (empty = auto-generate & persist in SQLite)
+    session_secret: str = ""
+    # Session cookie lifetime in hours (default 7 days)
+    session_ttl_hours: int = 168
+    # Override Secure flag on session cookie (None = auto-detect from HTTPS)
+    cookie_secure: Optional[bool] = None
+    # Expose FastAPI /docs, /redoc, /openapi.json (disabled by default for public safety)
+    enable_docs: bool = False
 
     # Minutes without uplink before passive/unknown device is marked offline
     offline_timeout_min: int = 10
