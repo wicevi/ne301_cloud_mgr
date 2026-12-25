@@ -1,212 +1,85 @@
-# NE301 云端管理服务 — 需求说明
+# NE301 云端管理服务 — 需求与架构说明
 
 | 项 | 内容 |
-|----|------|
-| 版本 | 0.2（需求整理稿） |
-| 对应工程 | `tools/ne301_cloud_mgr/` |
-| 关联设备能力 | MQTT 上报 / 控制指令 / `remote_cmd`（config / OTA） |
-| 部署目标 | Windows、Linux；可部署到远程云主机 |
+|---|---|
+| 版本 | 1.0（对齐 NE301 v4.3.3 / CT-Remote/1 / CT-OTA/1） |
+| 对应工程 | 独立仓库 `ne301_cloud_mgr/` |
+| 关联协议 | `CT-Remote/1`（MQTT 远程控制与运维）、`CT-OTA/1`（独立 HTTP/HTTPS 版本同步与 OTA） |
+| 部署目标 | Windows、Linux、Docker / systemd 云主机 |
 
 ---
 
 ## 1. 背景与目标
 
-NE301 设备通过 MQTT 上报图片、状态与指令应答，并支持远程配置与 OTA。需要一套**简易但可用的云端管理服务**，让运维/研发人员：
+NE301 / NE302 及兼容 CamThink 终端同时支持两条运维通道：
+1. **MQTT 业务与远程控制（`CT-Remote/1`）**：上报图片/AI 结果、状态与指令回执，并支持远程抓拍、配置读写、模式切换、重启与 MQTT 远程 OTA。
+2. **独立 HTTP/HTTPS 定时版本同步（`CT-OTA/1`）**：完全独立于 MQTT 运行，支持设备定点/顺带/手动 Check-In、按型号/通道/定向设备下发多组件升级或 `defer` 延后重试、429 限流测试及全阶段审计上报。
 
-1. 登记设备并绑定其 MQTT 主题与调度策略  
-2. 实时查看设备状态（版本、电量、通信方式等）  
-3. 下发控制指令与配置  
-4. 上传固件并一键下发 OTA  
-5. 接收并归档图片；有 AI 结果时可选择叠加绘制后查看  
-
-**当前实现（v0.1）已覆盖上述主流程并通过实机联调，但管理界面仅为功能原型，视觉与信息架构不达产品级，需按本文档重做 UI。**
+本服务提供统一的轻量级云端管理台，满足研发联调与现场运维需求。
 
 ---
 
-## 2. 用户与场景
+## 2. 核心功能
 
-| 角色 | 典型场景 |
-|------|----------|
-| 研发联调 | 本机或局域网起服务，对接公共/私有 Broker，验证 capture / config / OTA |
-| 现场运维 | 云主机部署，按设备列表巡检状态、拉配置、推配置、发 OTA |
-| 低功耗运维 | 设备多数时间休眠：指令需「等下次上报/图片」或 Retain，再在 listen 窗口执行 |
+### 2.1 设备管理与在线感知（多源融合）
 
----
+| ID | 能力 | 说明 |
+|---|---|---|
+| D1 | 设备登记与编辑 | 支持按 MAC 后 6 位登记，默认主题 `ne301/<MAC6>/down/control`、`ne301/<MAC6>/upload/report` 与可选 `ne301/<MAC6>/state` |
+| D2 | 主动 Birth/LWT 模式 | 设备启用 `presence_enable=true` 时，接收 `state` 主题的 Birth / `sleeping` / LWT 保留消息 |
+| D3 | 被动模式兼容（默认） | 对齐 NE301 v4.3.3 默认静默策略（`presence_enable=false`）：无 `state` 主题报文时，结合业务上行活跃度、`caps_report`、`config_get`/`config_report`、`config_set`（含整型 `0/1` 功耗模式）及 `sleep` 回执自动同步 `online` / `sleeping` / `connectivity`，并支持检测 `presence_enable=false` 后自动将旧 Birth 源降级为被动追踪 |
+| D4 | EMQX `$SYS` 接入（可选） | 可订阅 Broker 原生连接事件，与 Birth/LWT 及被动上行按优先级融合 |
+| D5 | 实时事件流（SSE） | 实时推送连接态、状态更新、指令回执、图片到达、MQTT OTA 与 HTTP OTA 审计事件 |
 
-## 3. 功能需求
+### 2.2 MQTT 远程控制与智能调度（`CT-Remote/1`）
 
-### 3.1 设备管理
+| ID | 能力 | 说明 |
+|---|---|---|
+| C1 | 标准指令集 | 支持 `caps_report`、`capture`、`sleep`、`task_completed`、`config_get`/`config_report`、`config_set`/`config_update`、`ota_update`、`reboot`/`restart` |
+| C2 | 调度策略 | 支持 **`auto`（默认智能路由）**、`immediate`、`retain`、`after_image`/`after_uplink`、`queue_retain`（队列 + 队首 Retain 自动递补）及 TTL 过期自动清理 |
+| C3 | 快捷模式切换 | 内置 NE301 全速（`current_mode=1`）/ 低功耗（`current_mode=0`）快捷按钮，也支持自定义机型模板 |
+| C4 | 配置中心 | 支持全量或按 `sections` 分节拉取配置、服务端缓存查看、JSON 校验后深合并下发与二次确认 |
+| C5 | MQTT 远程 OTA | 支持从固件库或外部直链发起 `ota_update`（`app`/`web`/`fsbl`/`wifi`/`ai`，旧 `ai_1`/`ai_2` 自动归一为 `ai`），展示 `accepted`/`downloading`/`writing`/`rebooting`/`boot_confirmed`/`failed` 全周期阶段 |
 
-| ID | 需求 | 优先级 |
-|----|------|--------|
-| D1 | 添加设备：名称、MAC 后 6 位（hex）；可覆盖控制/上报主题与 QoS | P0 |
-| D2 | 默认主题规则：`ne301/<mac6>/down/control`、`ne301/<mac6>/upload/report` | P0 |
-| D3 | 编辑设备：名称、主题、QoS、默认下发策略、备注 | P0 |
-| D4 | 删除设备（及关联本地图片元数据策略需明确：级联删除或保留） | P0 |
-| D5 | 列表展示：在线/离线、版本、电量、最近上报时间、默认策略 | P0 |
-| D6 | 服务与设备须连接**同一 MQTT Broker**（服务级配置，非每设备独立 Broker，首期） | P0 |
+### 2.3 独立 HTTP/HTTPS OTA 版本管理中心（`CT-OTA/1`）
 
-### 3.2 实时状态
+| ID | 能力 | 说明 |
+|---|---|---|
+| H1 | 设备公共接口 | `POST /api/v1/ota/check` 与 `POST /api/v1/ota/report`，独立使用 `CT-OTA/1` 鉴权（`none` / `bearer` / `basic` / `custom`），与管理台登录 Cookie 解耦 |
+| H2 | 服务端全局策略 | 可配置鉴权模式与密钥、全局 `429 Retry-After` 限流测试秒数、无策略返回 `204` 或 `action=none`、进度上报开关及步长/最小间隔 |
+| H3 | 发布策略治理 | 支持按优先级顺序匹配 `model`、`hw_rev`、`variant`、`channel`、`target_devices`、`constraints`（如 `allowed_net`）；支持 `active` / `defer` / `none` / `paused` 四态与 `allow_downgrade`（允许低版本覆盖，同版本不重刷） |
+| H4 | 设备签入与审计 | 展示所有签入设备组件版本（含槽位）、网络/供电/电量、最近检查动作与最近 OTA 阶段；留存全链路检查与进度/结果审计日志并支持筛选与清空 |
+| H5 | 固件库保护 | 固件包正被进行中/排队中的 MQTT OTA 或未暂停的 HTTP OTA 策略引用时禁止误删（返回 `409`） |
 
-| ID | 需求 | 优先级 |
-|----|------|--------|
-| S1 | 从上报 JSON 的 `device_info` 更新：软件/硬件版本、电量、供电、通信、序列号、MAC、设备名 | P0 |
-| S2 | `last_seen` / 在线判定（超时未上报标离线，超时可配置，默认约 10 分钟） | P0 |
-| S3 | 管理端实时事件流（SSE 或等价）：连接、状态、指令、图片、OTA 阶段 | P0 |
-| S4 | 指令 ACK / `phase` 进度与 `request_id` 可关联到指令历史 | P0 |
+### 2.4 图片归档与 AI 标注
 
-### 3.3 指令下发
+| ID | 能力 | 说明 |
+|---|---|---|
+| I1 | 图片接收 | 兼容单包 Base64 / data-URL 与分包（`image_chunked_header` + `image_chunk`）重组落盘 |
+| I2 | AI 框叠加 | 按归一化坐标叠加绘制检测框，支持原图/标注图切换、重新绘制、大图翻页与 ZIP 批量打包导出 |
 
-| ID | 需求 | 优先级 |
-|----|------|--------|
-| C1 | 支持：`capture`、`sleep`、`task_completed`、`config_report`、`config_update`、`ota_update` | P0 |
-| C2 | 信封：`{ "cmd", "request_id", "params?" }`，发往设备控制主题 | P0 |
-| C3 | **下发策略（三选一，设备默认 + 单次覆盖）** | P0 |
-| C3a | `immediate`：立即 publish（**仅全速/full-power**；非全速 UI/API 禁用并改走 retain） | P0 |
-| C3b | `after_image`：入队，收到该设备图片/完整上报后再发（适合 LP listen 窗口） | P0 |
-| C3c | `retain`：Retain=1 常驻 Broker，设备上线/订阅后执行；支持一键清 Retain；**非全速默认策略** | P0 |
-| C4 | 快捷操作入口（拍照±AI、休眠、任务完成等）+ 指令历史（时间/命令/策略/状态/request_id） | P0 |
+### 2.5 安全与部署
 
-### 3.4 配置获取与下发
-
-| ID | 需求 | 优先级 |
-|----|------|--------|
-| F1 | **拉取**：下发 `config_report`，收到 `phase=done` 且含 `config` 后缓存到服务端 | P0 |
-| F2 | 界面可查看最近一次缓存配置（时间戳 + JSON） | P0 |
-| F3 | **下发**：编辑后下发 `config_update`（`params.config` 为对象） | P0 |
-| F4 | 下发前二次确认；格式校验（合法 JSON）；可选格式化/复制 | P1 |
-| F5 | 配置变更结果进入指令历史与事件流（含失败原因） | P0 |
-
-> 前置：设备已开启 `remote_cmd_enable`。
-
-### 3.5 固件与 OTA
-
-| ID | 需求 | 优先级 |
-|----|------|--------|
-| O1 | 上传固件包到服务端；记录类型（app/web/fsbl/wifi/ai_1/ai_2）、版本备注、大小、校验摘要 | P0 |
-| O2 | 提供设备可访问的 HTTP 下载 URL（基于 `PUBLIC_BASE_URL`） | P0 |
-| O3 | 一键 OTA：选固件 → 按策略下发 `ota_update`（`url` + `firmware_type`） | P0 |
-| O4 | 展示 OTA 阶段：`downloading` / `writing` / `rebooting` / `boot_confirmed` / `failed` | P0 |
-| O5 | 删除固件库条目及文件 | P1 |
-| O6 | 明确提示：设备网络必须能访问 `PUBLIC_BASE_URL`（不可仅用本机不可达的 loopback） | P0 |
-
-### 3.6 图片与 AI
-
-| ID | 需求 | 优先级 |
-|----|------|--------|
-| I1 | 接收单包 `image_data`（Base64 / data-URL）落盘归档 | P0 |
-| I2 | 支持分片：`image_chunked_header` + `image_chunk` 组装后落盘 | P0 |
-| I3 | 保存 metadata（image_id、触发源、分辨率、时间等）与可选 `ai_result` | P0 |
-| I4 | **可选 AI 绘制**：按 OD/ISEG 的归一化框叠框图；界面可切换原图 / 标注图 | P0 |
-| I5 | 图片列表按设备筛选；大图预览；可重新绘制 | P1 |
-| I6 | 存储路径与容量策略（目录、保留天数/数量）可配置 —— 首期可写死默认，二期完善 | P2 |
-
-### 3.7 系统与安全
-
-| ID | 需求 | 优先级 |
-|----|------|--------|
-| X1 | 服务配置：Broker 地址/端口/账号、监听端口、`PUBLIC_BASE_URL`、数据目录 | P0 |
-| X2 | 可选 HTTP Basic（或后续 Token）保护管理 API 与页面；固件下载 URL 需可被设备匿名拉取（或设备侧可带 Token 的二期方案） | P0 / P2 |
-| X3 | 健康检查：MQTT 是否已连接、当前 Broker、`PUBLIC_BASE_URL` | P0 |
-| X4 | Windows / Linux 本机运行 + Docker / Compose 云部署 | P0 |
+| ID | 能力 | 说明 |
+|---|---|---|
+| X1 | 管理员认证 | `.env` 配置 `ADMIN_USER`/`ADMIN_PASSWORD` 后启用 `/login` 签名 `HttpOnly` Cookie 会话（兼容 API `Basic Auth`）、同 IP 连续 5 次失败锁 5 分钟（`429`）、默认关闭 Swagger `/docs` |
+| X2 | 公网/局域网下载 | `PUBLIC_BASE_URL` 作为固件下载与 `report_url` 的权威前缀；`GET /api/firmware/{id}/download` 免管理台 Cookie 供设备直连拉包 |
+| X3 | 响应式管理 UI | 已完成 Tailwind 产品级重构，覆盖桌面（1280/1440px）、平板（854/1180px）与窄屏抽屉适配 |
 
 ---
 
-## 4. 与设备协议对齐（约束）
+## 3. 验收基线
 
-以下为现网设备行为，云端不得另起协议：
-
-- 控制主题：设备 `data_receive_topic`；上报主题：`data_report_topic`  
-- 上报可含：`device_info`、`metadata`、`image_data` / 分片、`ai_result`、指令应答（`cmd` + `success` + 可选 `phase`）  
-- AI 框：`x,y,width,height` 为相对图像的归一化坐标（左上 + 宽高）  
-- OTA：设备 HTTP GET `url` 拉包；成功后可能重启并以 `boot_confirmed` 等阶段上报  
-- LP + time-optimized：相机可能已关，远程 `capture` 会被拒绝；依赖 listen / Retain / after_image  
+1. **MQTT 远程控制**：添加设备后，无论 `presence_enable` 开或关，均能正常收图、拉取/下发配置、切换全速/低功耗模式并正确同步在线/休眠状态，支持 `auto` / `queue_retain` / `after_uplink` / `retain` 与清 Retain。
+2. **MQTT 远程 OTA**：上传固件后设备可经 `PUBLIC_BASE_URL` 下载并完成 `boot_confirmed`（坏包回滚时上报 `failed (500)`）。
+3. **HTTP/HTTPS OTA（`CT-OTA/1`）**：支持鉴权、多组件升级、`defer`、`429` 限流、`rolled_back (409)` 与黑名单 `skipped (412)` 闭环审计。
+4. **公网安全**：启用 `ADMIN_USER`/`ADMIN_PASSWORD` 后未登录重定向 `/login`，管理接口返回 `401`，设备 Check-In / Report / 固件下载按各自协议鉴权策略正常工作。
 
 ---
 
-## 5. 非功能需求
+## 4. 参考文档
 
-| ID | 需求 |
-|----|------|
-| N1 | 单进程可运行；依赖少（建议 Python 或等价）；跨 Win/Linux |
-| N2 | 数据持久化（设备、指令、图片元数据、固件索引）；图片/固件落磁盘 |
-| N3 | 首期单 Broker、设备数十～百台量级；不要求多租户 |
-| N4 | 关键路径有明确错误提示（MQTT 未连、队列满、JSON 非法、OTA 失败 phase） |
-| N5 | 文档：部署步骤、环境变量、与设备联调检查清单 |
-
----
-
-## 6. 界面与体验需求（重做目标）
-
-> 现状：深色功能原型，窄屏曾出现栏位重叠；信息密度与视觉层级不足，**不作为最终 UI**。
-
-### 6.1 信息架构
-
-1. **全局壳**：产品名、MQTT 连接态、环境/`PUBLIC_BASE_URL` 提示、用户/设置入口  
-2. **设备列表**（主导航）：搜索/筛选、在线态、关键指标（版本、电量、最后上报）  
-3. **设备工作台**（选中后）：  
-   - **概览**：状态卡片 + 最近事件摘要  
-   - **远程控制**：策略选择器（全局默认 + 本次覆盖，文案面向运维而非协议名堆砌）  
-   - **配置**：拉取 / 编辑 / 下发，大编辑器 + 危险操作确认  
-   - **图库**：时间线或网格，原图/AI 切换  
-   - **固件与 OTA**：上传、列表、一键升级与阶段条  
-
-### 6.2 视觉与交互原则
-
-| ID | 要求 |
-|----|------|
-| U1 | 统一设计语言：清晰字号层级、间距、主色/语义色（成功/警告/危险/信息），避免「控制台拼接感」 |
-| U2 | 桌面优先（≥1280）；平板/窄窗自适应，**禁止栏位重叠与内容互相穿透** |
-| U3 | 主操作一眼可辨（拉取配置、下发配置、拍照、一键 OTA）；次要操作收敛 |
-| U4 | 策略用业务语言：「立即发送」「等设备下次上报后再发」「Broker 保留消息」；高级项可展开 |
-| U5 | 长耗时任务（OTA、拉大配置）有进度/阶段，失败可读 |
-| U6 | 空态、加载态、离线态有明确引导（例如离线仍可排队 Retain / after_image） |
-| U7 | 中文界面为主；协议字段仅在高级/调试区展示 |
-| U8 | 可访问性：焦点顺序、对比度、关键按钮可键盘操作 |
-
-### 6.3 明确不做（首期 UI）
-
-- 多租户、复杂权限矩阵、移动 App  
-- 地图/视频实时流  
-- 在云端修改设备配网向导（除非后续单独立项）  
-
----
-
-## 7. 验收标准（摘要）
-
-实机（或等价联调环境）需验证：
-
-1. 添加设备后能订阅其上报主题并更新状态  
-2. `immediate` 下 config_report → 缓存可编辑；config_update → 设备确认成功  
-3. capture 图片落盘，列表可开；有检测框时可绘制切换  
-4. 固件上传后设备能经 `PUBLIC_BASE_URL` 下载；OTA 至 `boot_confirmed` 或明确失败  
-5. `after_image`：先排队，收图后自动发出；Retain 可下发与清除  
-6. Win / Linux（或 Docker）按文档可完成部署  
-7. **重做后的 UI**：无重叠、主路径 ≤3 次点击可达配置下发与 OTA，并通过一次可用性走查  
-
----
-
-## 8. 现状与差距
-
-| 模块 | 实现状态 | 备注 |
-|------|----------|------|
-| 设备 / MQTT / 指令 / 配置 / OTA / 图片 | 已有后端 + 实机验证 | 保留协议与数据层 |
-| 管理 UI | 仅功能原型 | **需按第 6 章重设计实现** |
-| 存储清理 / 鉴权增强 / 多 Broker | 未做或极简 | 见 P1/P2 |
-
----
-
-## 9. 建议交付物（UI 重做阶段）
-
-1. 线框或高保真（概览 / 配置 / 图库 / OTA 四屏）  
-2. 前端实现（可继续单页，但组件化、样式体系统一）  
-3. 与本文验收标准对应的测试记录  
-4. 更新 `README` 截图与操作说明  
-
----
-
-## 10. 参考
-
-- 设备主题与 MQTT 高级项：`documentation/release/v4.3.2/` 配置与 HTTP API 说明  
-- 协议行为：`Custom/Services/MQTT/mqtt_service.c`、`Custom/Services/RemoteCmd/remote_cmd.c`  
-- 现有工程：`tools/ne301_cloud_mgr/`（API 与数据模型可复用）  
+- `CT-Remote/1` 协议：`ne301/documentation/CT_REMOTE_PROTOCOL_cn.md`（[EN](../ne301/documentation/CT_REMOTE_PROTOCOL.md)）
+- `CT-OTA/1` 协议：`ne301/documentation/CT_OTA_PROTOCOL_cn.md`（[EN](../ne301/documentation/CT_OTA_PROTOCOL.md)）
+- NE301 v4.3.3 配置与 HTTP API：`ne301/documentation/release/v4.3.3/`
+- 设备端实现：`Custom/Services/MQTT/mqtt_service.c`、`Custom/Services/RemoteCmd/remote_cmd.c`、`Custom/Services/HttpOta/http_ota_service.c`
