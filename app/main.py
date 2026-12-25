@@ -54,6 +54,7 @@ from .auth import (
 )
 from .config import settings
 from .db import Database
+from .http_ota import create_http_ota_router
 from .image_store import draw_ai_overlay
 from .mqtt_bridge import MqttBridge, RetainOverwriteNeeded, VALID_DISPATCH_MODES
 from .quick_modes import (
@@ -76,7 +77,7 @@ _export_sem = asyncio.Semaphore(2)
 _MAX_EXPORT_BYTES = 512 * 1024 * 1024  # 512 MB cap per ZIP export
 _MAX_FIRMWARE_BYTES = 128 * 1024 * 1024  # 128 MB cap per firmware upload
 _MAX_OTA_URL_LEN = 1024
-_VALID_OTA_FW_TYPES = ("app", "web", "fsbl", "wifi", "ai_1", "ai_2")
+_VALID_OTA_FW_TYPES = ("app", "web", "fsbl", "wifi", "ai")
 
 
 def _enqueue_sse(q: asyncio.Queue, evt: dict[str, Any]) -> None:
@@ -114,8 +115,8 @@ def _parse_ne301_ota_header(head: bytes) -> tuple[Optional[str], Optional[str]]:
         0x01: "fsbl",
         0x02: "app",
         0x03: "web",
-        0x04: "ai_2",
-        0x05: "ai_2",
+        0x04: "ai",
+        0x05: "ai",
         0x08: "wifi",
     }
     fw_type = type_map.get(fw_code)
@@ -1139,6 +1140,9 @@ async def ota_device(device_id: str, body: OtaRequest, _: Any = Depends(require_
         fw_type = (body.firmware_type or "app").strip().lower()
         version = (body.version or "").strip()
 
+    if fw_type in ("ai_1", "ai_2"):
+        fw_type = "ai"
+
     if fw_type not in _VALID_OTA_FW_TYPES:
         raise HTTPException(
             400, f"不支持的 firmware_type: {fw_type}（允许: {', '.join(_VALID_OTA_FW_TYPES)}）"
@@ -1460,7 +1464,9 @@ async def upload_firmware(
 
     hdr_type, hdr_ver = _parse_ne301_ota_header(bytes(header_buf))
     resolved_ver = version.strip() or hdr_ver
-    resolved_type = firmware_type.strip() or hdr_type or "app"
+    resolved_type = (firmware_type.strip() or hdr_type or "app").lower()
+    if resolved_type in ("ai_1", "ai_2"):
+        resolved_type = "ai"
 
     row = db.add_firmware(
         {
@@ -1491,7 +1497,7 @@ async def delete_firmware(
     if not force and db.has_active_ota_referencing_firmware(fw_id):
         raise HTTPException(
             409,
-            "该固件包正在被进行中或排队中的 OTA 任务引用，请先取消对应 OTA 指令后再删除",
+            "该固件包正在被进行中/排队中的 MQTT OTA 任务或未暂停的 HTTP OTA 发布策略引用，请先取消对应指令或暂停/删除策略后再删除",
         )
     path = settings.firmware_dir / row["filename"]
     if path.is_file():
@@ -1523,3 +1529,12 @@ async def download_firmware(fw_id: str):
 async def unhandled(request: Request, exc: Exception):
     log.exception("unhandled %s", request.url.path)
     return JSONResponse({"detail": str(exc)}, status_code=500)
+
+
+app.include_router(
+    create_http_ota_router(
+        get_db=lambda: db,
+        require_auth_dep=require_auth,
+        broadcast_event=_broadcast_event,
+    )
+)

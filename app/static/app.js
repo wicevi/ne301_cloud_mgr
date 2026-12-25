@@ -1279,9 +1279,9 @@
                 </label>
                 <label class="flex items-center gap-gutter-xs font-label text-label-sm text-light-on-surface-variant" title="指令有效期（超过后设备侧自动拒绝并返回 410 Expired）">
                   TTL
-                  <select id="ttl-override" class="rounded-xs border border-light-outline-variant bg-light-surface text-body-sm py-1 px-2">${buildTtlOptionsHtml(state.sessionTtl)}</select>
+                  <select id="ttl-override" class="h-9 rounded-xs border border-light-outline-variant bg-light-surface text-body-sm py-2 px-2">${buildTtlOptionsHtml(state.sessionTtl)}</select>
                 </label>
-                <button type="button" data-action="clear-retain" title="清除 Broker 上该设备控制主题的 Retain 消息" class="inline-flex items-center gap-gutter-xs px-gutter-sm py-1 rounded-xs bg-transparent text-light-on-surface-variant border border-light-outline-variant hover:border-light-error hover:text-light-error font-label text-label-sm">
+                <button type="button" data-action="clear-retain" title="清除 Broker 上该设备控制主题的 Retain 消息" class="h-9 inline-flex items-center gap-gutter-xs px-gutter-sm rounded-xs bg-transparent text-light-on-surface-variant border border-light-outline-variant hover:border-light-error hover:text-light-error font-label text-label-sm whitespace-nowrap">
                   <span class="material-symbols-outlined text-body-lg">delete_sweep</span>
                   清除保留
                 </button>
@@ -1720,8 +1720,7 @@
     if (name.includes('fsbl')) type = 'fsbl';
     else if (name.includes('wifi')) type = 'wifi';
     else if (name.includes('web')) type = 'web';
-    else if (name.includes('ai_1') || name.includes('model1')) type = 'ai_1';
-    else if (name.includes('ai_2') || name.includes('model2') || name.includes('model')) type = 'ai_2';
+    else if (name.includes('model') || name.includes('_ai_') || name.includes('-ai-') || name.includes('ai_model')) type = 'ai';
     else if (name.includes('app')) type = 'app';
     const vm = name.match(/v(\d+\.\d+\.\d+(?:\.\d+)?)/i);
     return { type, version: vm ? vm[1] : null };
@@ -1763,7 +1762,7 @@
     const panel = $('workspace-tab-panels');
     if (!d || !panel) return;
 
-    const fwTypeOpts = (selected) => ['app', 'web', 'fsbl', 'wifi', 'ai_1', 'ai_2']
+    const fwTypeOpts = (selected) => ['app', 'web', 'fsbl', 'wifi', 'ai']
       .map((t) => `<option value="${t}" ${t === selected ? 'selected' : ''}>${t}</option>`).join('');
 
     panel.innerHTML = `
@@ -1786,15 +1785,15 @@
           </div>
           <div class="grid grid-cols-1 sm:grid-cols-2 gap-gutter-md">
             <label class="flex flex-col gap-1 font-label text-label-sm text-light-on-surface-variant sm:col-span-2">固件下载链接（HTTP / HTTPS）
-              <input id="ota-url-input" type="url" value="${escapeHtml(state.otaUrl)}" class="rounded-xs border border-light-outline-variant bg-light-surface font-mono text-mono-sm py-2 px-2.5" placeholder="https://github.com/.../releases/download/.../firmware_pkg.bin">
+              <input id="ota-url-input" type="url" value="${escapeHtml(state.otaUrl)}" class="h-9 rounded-xs border border-light-outline-variant bg-light-surface font-mono text-mono-sm py-0 px-2.5" placeholder="https://github.com/.../releases/download/.../firmware_pkg.bin">
             </label>
             <label class="flex flex-col gap-1 font-label text-label-sm text-light-on-surface-variant">固件类型
-              <select id="ota-url-type" class="rounded-xs border border-light-outline-variant bg-light-surface text-body-sm py-2">
+              <select id="ota-url-type" class="h-9 rounded-xs border border-light-outline-variant bg-light-surface text-body-sm py-2 px-2.5">
                 ${fwTypeOpts(state.otaUrlType || 'app')}
               </select>
             </label>
             <label class="flex flex-col gap-1 font-label text-label-sm text-light-on-surface-variant">版本标注
-              <input id="ota-url-version" value="${escapeHtml(state.otaUrlVersion)}" class="rounded-xs border border-light-outline-variant bg-light-surface text-body-sm py-2 px-2.5" placeholder="可选，检测链接可自动读取">
+              <input id="ota-url-version" value="${escapeHtml(state.otaUrlVersion)}" class="h-9 rounded-xs border border-light-outline-variant bg-light-surface text-body-sm py-0 px-2.5" placeholder="可选，检测链接可自动读取">
             </label>
           </div>
           <div class="flex flex-wrap items-center gap-gutter-sm">
@@ -1820,15 +1819,15 @@
           </div>
           <div class="grid grid-cols-1 sm:grid-cols-2 gap-gutter-md">
             <label class="flex flex-col gap-1 font-label text-label-sm text-light-on-surface-variant">类型
-              <select id="fw-type" class="rounded-xs border border-light-outline-variant bg-light-surface text-body-sm py-2">
+              <select id="fw-type" class="h-9 rounded-xs border border-light-outline-variant bg-light-surface text-body-sm py-2 px-2.5">
                 ${fwTypeOpts('app')}
               </select>
             </label>
             <label class="flex flex-col gap-1 font-label text-label-sm text-light-on-surface-variant">版本备注
-              <input id="fw-version" class="rounded-xs border border-light-outline-variant bg-light-surface text-body-sm py-2 px-2.5" placeholder="可选">
+              <input id="fw-version" class="h-9 rounded-xs border border-light-outline-variant bg-light-surface text-body-sm py-0 px-2.5" placeholder="可选">
             </label>
             <label class="flex flex-col gap-1 font-label text-label-sm text-light-on-surface-variant sm:col-span-2">备注
-              <input id="fw-notes" class="rounded-xs border border-light-outline-variant bg-light-surface text-body-sm py-2 px-2.5" placeholder="可选">
+              <input id="fw-notes" class="h-9 rounded-xs border border-light-outline-variant bg-light-surface text-body-sm py-0 px-2.5" placeholder="可选">
             </label>
             <label class="flex flex-col gap-1 font-label text-label-sm text-light-on-surface-variant sm:col-span-2">固件文件
               <input type="file" id="fw-file" class="text-body-sm">
@@ -1851,17 +1850,22 @@
       </section>`;
   }
 
+  function isHttpOtaOpen() {
+    return Boolean(window.__httpOtaCenter && window.__httpOtaCenter.isOpen());
+  }
+
   function renderWorkspace() {
     const d = currentDevice();
     const empty = $('empty-workspace');
     const ws = $('device-workspace');
+    const hotaOpen = isHttpOtaOpen();
     if (!d) {
-      if (empty) empty.classList.remove('hidden');
+      if (empty) empty.classList.toggle('hidden', hotaOpen);
       if (ws) ws.classList.add('hidden');
       return;
     }
     if (empty) empty.classList.add('hidden');
-    if (ws) ws.classList.remove('hidden');
+    if (ws) ws.classList.toggle('hidden', hotaOpen);
     renderWorkspaceHeader();
     if (state.tab === 'overview') renderOverviewPanel();
     else if (state.tab === 'config') renderConfigPanel();
@@ -2157,6 +2161,9 @@
   }
 
   async function selectDevice(id) {
+    if (window.__httpOtaCenter?.isOpen?.()) {
+      window.__httpOtaCenter.close(true);
+    }
     if (state.selected !== id) {
       resetSelectedDeviceState();
     }
@@ -3282,6 +3289,9 @@
   }
 
   function pushEvent(evt) {
+    if (evt.kind === 'http_ota' && window.__httpOtaCenter?.isOpen?.()) {
+      window.__httpOtaCenter.onSseEvent?.(evt);
+    }
     const forSelected = Boolean(state.selected && evt.device_id === state.selected);
     const isGlobalEvt = !evt.device_id;
     const refreshKinds = ['presence', 'status', 'image', 'storage', 'cmd_report', 'cmd_sent', 'cmd_queued', 'cmd_cancelled', 'retain_cleared', 'device', 'settings', 'firmware'];
@@ -3930,6 +3940,12 @@
       }
     }, 30000);
   }
+
+  window.__cloudMgrWorkspace = {
+    renderWorkspace,
+    hasSelectedDevice: () => Boolean(currentDevice()),
+    notify,
+  };
 
   if (document.readyState === 'loading') {
     document.addEventListener('DOMContentLoaded', init);

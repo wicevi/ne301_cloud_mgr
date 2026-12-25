@@ -129,11 +129,81 @@ CREATE TABLE IF NOT EXISTS kv_settings (
     updated_at REAL NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS http_ota_devices (
+    device_id TEXT PRIMARY KEY,
+    model TEXT,
+    hw_rev TEXT,
+    variant TEXT,
+    sn TEXT,
+    mac TEXT,
+    channel TEXT,
+    connectivity TEXT,
+    power TEXT,
+    battery_pct INTEGER,
+    net_type TEXT,
+    uptime_s INTEGER,
+    time_synced INTEGER,
+    components_json TEXT,
+    capabilities_json TEXT,
+    last_ota_json TEXT,
+    last_check_at REAL,
+    last_trigger TEXT,
+    last_action TEXT,
+    last_release_id TEXT,
+    created_at REAL NOT NULL,
+    updated_at REAL NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS http_ota_policies (
+    release_id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    model TEXT NOT NULL DEFAULT '*',
+    hw_rev TEXT NOT NULL DEFAULT '',
+    variant TEXT NOT NULL DEFAULT '',
+    channel TEXT NOT NULL DEFAULT 'stable',
+    target_devices_json TEXT,
+    status TEXT NOT NULL DEFAULT 'active',
+    priority INTEGER NOT NULL DEFAULT 100,
+    next_check_sec INTEGER NOT NULL DEFAULT 0,
+    jitter_sec INTEGER NOT NULL DEFAULT 0,
+    constraints_json TEXT,
+    policy_json TEXT,
+    packages_json TEXT,
+    notes TEXT NOT NULL DEFAULT '',
+    created_at REAL NOT NULL,
+    updated_at REAL NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS http_ota_audit_logs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    created_at REAL NOT NULL,
+    device_ts REAL,
+    req_id TEXT,
+    device_id TEXT NOT NULL,
+    model TEXT,
+    release_id TEXT,
+    pkg_index INTEGER,
+    pkg_total INTEGER,
+    fw_type TEXT,
+    from_version TEXT,
+    to_version TEXT,
+    phase TEXT NOT NULL,
+    percent INTEGER,
+    bytes_done INTEGER,
+    bytes_total INTEGER,
+    success INTEGER NOT NULL DEFAULT 1,
+    code INTEGER,
+    message TEXT,
+    raw_json TEXT
+);
+
 CREATE INDEX IF NOT EXISTS idx_images_device ON images(device_id, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_commands_device ON commands(device_id, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_commands_pending ON commands(device_id, status);
 CREATE INDEX IF NOT EXISTS idx_events_created ON events(created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_events_device ON events(device_id, id DESC);
+CREATE INDEX IF NOT EXISTS idx_hota_logs_device ON http_ota_audit_logs(device_id, id DESC);
+CREATE INDEX IF NOT EXISTS idx_hota_logs_id ON http_ota_audit_logs(id DESC);
 """
 
 
@@ -604,6 +674,18 @@ class Database:
         args.append(device_id)
         self.execute(f"UPDATE devices SET {', '.join(sets)} WHERE id = ?", tuple(args))
 
+    def downgrade_presence_to_passive(self, device_id: str) -> None:
+        """Stop exempting a device from passive stale timeout once Birth/LWT is disabled."""
+        now = self._now()
+        self.execute(
+            """
+            UPDATE devices
+            SET presence_source = 'uplink', updated_at = ?
+            WHERE id = ? AND presence_source IN ('birth', 'lwt')
+            """,
+            (now, device_id),
+        )
+
     def update_device_capabilities(self, device_id: str, caps: dict[str, Any]) -> None:
         now = self._now()
         sets = ["capabilities_json = ?", "last_seen_at = ?", "updated_at = ?"]
@@ -614,9 +696,23 @@ class Database:
         if caps.get("fw"):
             sets.append("software_version = ?")
             args.append(str(caps["fw"]))
-        if caps.get("connectivity") in ("always_online", "sleep_wakeup"):
+        conn = caps.get("connectivity")
+        if conn in ("always_online", "sleep_wakeup"):
             sets.append("connectivity = ?")
-            args.append(caps["connectivity"])
+            args.append(conn)
+            if conn == "always_online":
+                sets.append("presence_state = 'online'")
+                sets.append("online = 1")
+        pres_disabled = (
+            caps.get("presence_enabled") is False
+            or (isinstance(caps.get("features"), list) and "presence" not in caps["features"])
+        )
+        if pres_disabled:
+            sets.append(
+                "presence_source = CASE "
+                "WHEN presence_source IN ('birth', 'lwt') OR presence_source IS NULL THEN 'uplink' "
+                "ELSE presence_source END"
+            )
         args.append(device_id)
         self.execute(f"UPDATE devices SET {', '.join(sets)} WHERE id = ?", tuple(args))
 
@@ -1107,7 +1203,41 @@ class Database:
                 """,
                 (pattern,),
             )
-        return row is not None
+        if row is not None:
+            return True
+
+        # Also protect firmware referenced by any active CT-OTA/1 HTTP OTA policy
+        policies = self.fetchall(
+            "SELECT packages_json, target_devices_json FROM http_ota_policies WHERE status = 'active'"
+        )
+        dl_frag = f"/api/firmware/{fw_id}/download"
+        for pol in policies:
+            try:
+                pkgs = json.loads(pol.get("packages_json") or "[]")
+            except Exception:
+                pkgs = []
+            if not isinstance(pkgs, list):
+                continue
+            refs_fw = any(
+                isinstance(pk, dict)
+                and (
+                    str(pk.get("firmware_id") or "").strip() == fw_id
+                    or dl_frag in str(pk.get("url") or "")
+                )
+                for pk in pkgs
+            )
+            if not refs_fw:
+                continue
+            if exclude_device_id:
+                try:
+                    targets = json.loads(pol.get("target_devices_json") or "[]")
+                except Exception:
+                    targets = []
+                # If the policy exclusively targets the device being deleted, don't block
+                if isinstance(targets, list) and len(targets) == 1 and str(targets[0]) == exclude_device_id:
+                    continue
+            return True
+        return False
 
     # ---------- firmware ----------
 
@@ -1482,3 +1612,229 @@ class Database:
             """,
             (key, str(value), self._now()),
         )
+
+    # ---------- CT-OTA/1 HTTP OTA ----------
+
+    def upsert_http_ota_device(self, data: dict[str, Any]) -> dict[str, Any]:
+        now = self._now()
+        dev_id = str(data["device_id"])
+        self.execute(
+            """
+            INSERT INTO http_ota_devices(
+                device_id, model, hw_rev, variant, sn, mac, channel,
+                connectivity, power, battery_pct, net_type, uptime_s, time_synced,
+                components_json, capabilities_json, last_ota_json,
+                last_check_at, last_trigger, last_action, last_release_id,
+                created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(device_id) DO UPDATE SET
+                model = COALESCE(excluded.model, http_ota_devices.model),
+                hw_rev = COALESCE(excluded.hw_rev, http_ota_devices.hw_rev),
+                variant = COALESCE(excluded.variant, http_ota_devices.variant),
+                sn = COALESCE(excluded.sn, http_ota_devices.sn),
+                mac = COALESCE(excluded.mac, http_ota_devices.mac),
+                channel = COALESCE(excluded.channel, http_ota_devices.channel),
+                connectivity = COALESCE(excluded.connectivity, http_ota_devices.connectivity),
+                power = COALESCE(excluded.power, http_ota_devices.power),
+                battery_pct = COALESCE(excluded.battery_pct, http_ota_devices.battery_pct),
+                net_type = COALESCE(excluded.net_type, http_ota_devices.net_type),
+                uptime_s = COALESCE(excluded.uptime_s, http_ota_devices.uptime_s),
+                time_synced = COALESCE(excluded.time_synced, http_ota_devices.time_synced),
+                components_json = COALESCE(excluded.components_json, http_ota_devices.components_json),
+                capabilities_json = COALESCE(excluded.capabilities_json, http_ota_devices.capabilities_json),
+                last_ota_json = COALESCE(excluded.last_ota_json, http_ota_devices.last_ota_json),
+                last_check_at = COALESCE(excluded.last_check_at, http_ota_devices.last_check_at),
+                last_trigger = COALESCE(excluded.last_trigger, http_ota_devices.last_trigger),
+                last_action = COALESCE(excluded.last_action, http_ota_devices.last_action),
+                last_release_id = COALESCE(excluded.last_release_id, http_ota_devices.last_release_id),
+                updated_at = excluded.updated_at
+            """,
+            (
+                dev_id,
+                data.get("model"),
+                data.get("hw_rev"),
+                data.get("variant"),
+                data.get("sn"),
+                data.get("mac"),
+                data.get("channel"),
+                data.get("connectivity"),
+                data.get("power"),
+                data.get("battery_pct"),
+                data.get("net_type"),
+                data.get("uptime_s"),
+                data.get("time_synced"),
+                data.get("components_json"),
+                data.get("capabilities_json"),
+                data.get("last_ota_json"),
+                data.get("last_check_at"),
+                data.get("last_trigger"),
+                data.get("last_action"),
+                data.get("last_release_id"),
+                now,
+                now,
+            ),
+        )
+        return self.get_http_ota_device(dev_id) or {}
+
+    def get_http_ota_device(self, device_id: str) -> Optional[dict[str, Any]]:
+        return self.fetchone(
+            "SELECT * FROM http_ota_devices WHERE device_id = ?", (device_id,)
+        )
+
+    def list_http_ota_devices(self) -> list[dict[str, Any]]:
+        return self.fetchall(
+            "SELECT * FROM http_ota_devices ORDER BY COALESCE(last_check_at, updated_at) DESC"
+        )
+
+    def delete_http_ota_device(self, device_id: str) -> None:
+        self.execute("DELETE FROM http_ota_devices WHERE device_id = ?", (device_id,))
+
+    def upsert_http_ota_policy(self, data: dict[str, Any]) -> dict[str, Any]:
+        now = self._now()
+        rid = str(data["release_id"])
+        existing = self.fetchone(
+            "SELECT created_at FROM http_ota_policies WHERE release_id = ?", (rid,)
+        )
+        created_at = float(existing["created_at"]) if existing else now
+        self.execute(
+            """
+            INSERT INTO http_ota_policies(
+                release_id, name, model, hw_rev, variant, channel,
+                target_devices_json, status, priority, next_check_sec, jitter_sec,
+                constraints_json, policy_json, packages_json, notes,
+                created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(release_id) DO UPDATE SET
+                name = excluded.name,
+                model = excluded.model,
+                hw_rev = excluded.hw_rev,
+                variant = excluded.variant,
+                channel = excluded.channel,
+                target_devices_json = excluded.target_devices_json,
+                status = excluded.status,
+                priority = excluded.priority,
+                next_check_sec = excluded.next_check_sec,
+                jitter_sec = excluded.jitter_sec,
+                constraints_json = excluded.constraints_json,
+                policy_json = excluded.policy_json,
+                packages_json = excluded.packages_json,
+                notes = excluded.notes,
+                updated_at = excluded.updated_at
+            """,
+            (
+                rid,
+                data.get("name") or rid,
+                data.get("model") or "*",
+                data.get("hw_rev") or "",
+                data.get("variant") or "",
+                data.get("channel") or "stable",
+                json.dumps(data.get("target_devices") or [], ensure_ascii=False),
+                data.get("status") or "active",
+                int(data.get("priority") if data.get("priority") is not None else 100),
+                int(data.get("next_check_sec") or 0),
+                int(data.get("jitter_sec") or 0),
+                json.dumps(data.get("constraints") or {}, ensure_ascii=False),
+                json.dumps(data.get("policy") or {}, ensure_ascii=False),
+                json.dumps(data.get("packages") or [], ensure_ascii=False),
+                data.get("notes") or "",
+                created_at,
+                now,
+            ),
+        )
+        return self.get_http_ota_policy(rid) or {}
+
+    def get_http_ota_policy(self, release_id: str) -> Optional[dict[str, Any]]:
+        return self.fetchone(
+            "SELECT * FROM http_ota_policies WHERE release_id = ?", (release_id,)
+        )
+
+    def list_http_ota_policies(self) -> list[dict[str, Any]]:
+        return self.fetchall(
+            "SELECT * FROM http_ota_policies ORDER BY priority ASC, updated_at DESC"
+        )
+
+    def delete_http_ota_policy(self, release_id: str) -> None:
+        self.execute("DELETE FROM http_ota_policies WHERE release_id = ?", (release_id,))
+
+    def add_http_ota_audit_log(self, data: dict[str, Any]) -> dict[str, Any]:
+        now = self._now()
+        with self._lock:
+            cur = self._conn.execute(
+                """
+                INSERT INTO http_ota_audit_logs(
+                    created_at, device_ts, req_id, device_id, model, release_id,
+                    pkg_index, pkg_total, fw_type, from_version, to_version,
+                    phase, percent, bytes_done, bytes_total, success, code, message, raw_json
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    now,
+                    data.get("device_ts"),
+                    data.get("req_id"),
+                    str(data.get("device_id") or "unknown"),
+                    data.get("model"),
+                    data.get("release_id"),
+                    data.get("pkg_index"),
+                    data.get("pkg_total"),
+                    data.get("fw_type"),
+                    data.get("from_version"),
+                    data.get("to_version"),
+                    str(data.get("phase") or "unknown"),
+                    data.get("percent"),
+                    data.get("bytes_done"),
+                    data.get("bytes_total"),
+                    1 if data.get("success", True) else 0,
+                    data.get("code"),
+                    data.get("message"),
+                    data.get("raw_json"),
+                ),
+            )
+            row_id = cur.lastrowid
+            # Keep audit table bounded to latest 2000 rows
+            self._conn.execute(
+                """
+                DELETE FROM http_ota_audit_logs
+                WHERE id NOT IN (SELECT id FROM http_ota_audit_logs ORDER BY id DESC LIMIT 2000)
+                """
+            )
+            self._conn.commit()
+        return self.fetchone("SELECT * FROM http_ota_audit_logs WHERE id = ?", (row_id,)) or {}
+
+    def query_http_ota_audit_logs(
+        self,
+        device_id: Optional[str] = None,
+        release_id: Optional[str] = None,
+        phase: Optional[str] = None,
+        limit: int = 50,
+        offset: int = 0,
+    ) -> dict[str, Any]:
+        limit = max(1, min(200, int(limit)))
+        offset = max(0, int(offset))
+        conds: list[str] = []
+        args: list[Any] = []
+        if device_id:
+            conds.append("device_id = ?")
+            args.append(device_id)
+        if release_id:
+            conds.append("release_id = ?")
+            args.append(release_id)
+        if phase:
+            conds.append("phase = ?")
+            args.append(phase)
+        where_sql = f"WHERE {' AND '.join(conds)}" if conds else ""
+        tot_row = self.fetchone(
+            f"SELECT COUNT(*) AS cnt FROM http_ota_audit_logs {where_sql}",
+            tuple(args),
+        )
+        total = int((tot_row or {}).get("cnt") or 0)
+        items = self.fetchall(
+            f"SELECT * FROM http_ota_audit_logs {where_sql} ORDER BY id DESC LIMIT ? OFFSET ?",
+            tuple(args + [limit, offset]),
+        )
+        return {"items": items, "total": total, "limit": limit, "offset": offset}
+
+    def clear_http_ota_audit_logs(self, device_id: Optional[str] = None) -> None:
+        if device_id:
+            self.execute("DELETE FROM http_ota_audit_logs WHERE device_id = ?", (device_id,))
+        else:
+            self.execute("DELETE FROM http_ota_audit_logs")

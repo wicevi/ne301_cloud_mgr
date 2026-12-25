@@ -37,6 +37,24 @@ def _is_always_online_connected(device: dict[str, Any]) -> bool:
     )
 
 
+def _parse_power_mode(val: Any) -> str:
+    """Normalize NE301 power_mode_config mode value (0/1 int or string) to 'low_power' | 'full_speed' | ''."""
+    if val is None or isinstance(val, bool):
+        return ""
+    if isinstance(val, int):
+        if val == 0:
+            return "low_power"
+        if val == 1:
+            return "full_speed"
+        return ""
+    s = str(val).strip().lower()
+    if s in ("0", "low_power", "sleep", "sleep_wakeup"):
+        return "low_power"
+    if s in ("1", "full_speed", "always_online"):
+        return "full_speed"
+    return ""
+
+
 class MqttBridge:
     def __init__(
         self,
@@ -160,6 +178,10 @@ class MqttBridge:
         try:
             text = msg.payload.decode("utf-8", errors="replace") if msg.payload else ""
             if not text:
+                # Empty retained payload on state_topic means device cleared Birth/LWT (presence disabled)
+                st_clear_dev = self.db.get_device_by_state_topic(topic)
+                if st_clear_dev:
+                    self.db.downgrade_presence_to_passive(st_clear_dev["id"])
                 return
             payload = json.loads(text)
         except Exception as exc:
@@ -477,6 +499,77 @@ class MqttBridge:
             else:
                 summary += " (applied live)"
 
+            # Sync connectivity/presence from config_set ACK so devices with active
+            # presence reporting disabled (default) still reflect mode transitions cleanly.
+            if cmd_row and cmd_row.get("params_json"):
+                try:
+                    sent_params = json.loads(cmd_row["params_json"])
+                except Exception:
+                    sent_params = None
+                if isinstance(sent_params, dict):
+                    sent_cfg = sent_params.get("config") if isinstance(sent_params.get("config"), dict) else sent_params
+                    ms_p = sent_cfg.get("mqtt_service")
+                    if isinstance(ms_p, dict) and "presence_enable" in ms_p and ms_p.get("presence_enable") in (False, 0):
+                        self.db.downgrade_presence_to_passive(device["id"])
+                    pm_p = sent_cfg.get("power_mode_config")
+                    if isinstance(pm_p, dict):
+                        raw_mode = pm_p.get("current_mode")
+                        if raw_mode is None and rebooting:
+                            raw_mode = pm_p.get("default_mode")
+                        target_mode = _parse_power_mode(raw_mode)
+                        fresh_dev = self.db.get_device(device["id"]) or device
+                        cur_src = str(fresh_dev.get("presence_source") or "")
+                        if target_mode == "low_power" and cur_src != "emqx_sys" and not (
+                            cur_src == "birth"
+                            and fresh_dev.get("presence_state") == "sleeping"
+                            and fresh_dev.get("connectivity") == "sleep_wakeup"
+                        ):
+                            self.db.update_device_presence(
+                                device["id"],
+                                presence_state="sleeping",
+                                presence_source="cmd_ack",
+                                connectivity="sleep_wakeup",
+                            )
+                            self._emit(
+                                device["id"],
+                                "presence",
+                                f"{device['name']} sleeping (cmd_ack, sleep_wakeup)",
+                                {"state": "sleeping", "connectivity": "sleep_wakeup", "source": "cmd_ack"},
+                            )
+                        elif target_mode == "full_speed" and (
+                            cur_src not in ("birth", "emqx_sys")
+                            or fresh_dev.get("connectivity") != "always_online"
+                        ):
+                            next_src = cur_src if cur_src in ("birth", "emqx_sys") else "cmd_ack"
+                            self.db.update_device_presence(
+                                device["id"],
+                                presence_state="online",
+                                presence_source=next_src,
+                                connectivity="always_online",
+                            )
+                            self._emit(
+                                device["id"],
+                                "presence",
+                                f"{device['name']} online ({next_src}, always_online)",
+                                {"state": "online", "connectivity": "always_online", "source": next_src},
+                            )
+
+        if cmd_name == "sleep" and phase in (None, "done") and success is not False:
+            fresh_dev = self.db.get_device(device["id"]) or device
+            if str(fresh_dev.get("presence_source") or "") != "emqx_sys":
+                self.db.update_device_presence(
+                    device["id"],
+                    presence_state="sleeping",
+                    presence_source="cmd_ack",
+                    connectivity="sleep_wakeup",
+                )
+                self._emit(
+                    device["id"],
+                    "presence",
+                    f"{device['name']} sleeping (sleep_ack)",
+                    {"state": "sleeping", "connectivity": "sleep_wakeup", "source": "cmd_ack"},
+                )
+
         # Persist capabilities from caps_report
         if cmd_name == "caps_report" and isinstance(data, dict) and success is not False:
             self.db.update_device_capabilities(device["id"], data)
@@ -497,6 +590,23 @@ class MqttBridge:
                 else:
                     self.db.save_device_config(device["id"], cfg_obj)
                     summary += " (config saved)"
+                ms_cfg = cfg_obj.get("mqtt_service")
+                if isinstance(ms_cfg, dict) and "presence_enable" in ms_cfg and ms_cfg.get("presence_enable") in (False, 0):
+                    self.db.downgrade_presence_to_passive(device["id"])
+                pm_cfg = cfg_obj.get("power_mode_config")
+                if isinstance(pm_cfg, dict):
+                    cm = _parse_power_mode(pm_cfg.get("current_mode"))
+                    fresh_dev = self.db.get_device(device["id"]) or device
+                    cur_src = str(fresh_dev.get("presence_source") or "")
+                    if cm == "full_speed":
+                        self.db.update_device_presence(
+                            device["id"],
+                            presence_state="online",
+                            presence_source=cur_src if cur_src in ("birth", "emqx_sys") else "uplink",
+                            connectivity="always_online",
+                        )
+                    elif cm == "low_power" and fresh_dev.get("connectivity") != "sleep_wakeup":
+                        self.db.update_device(device["id"], {"connectivity": "sleep_wakeup"})
 
         self._emit(device["id"], "cmd_report", summary, payload)
 

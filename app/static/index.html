@@ -179,19 +179,29 @@ if (typeof module !== 'undefined') module.exports = globalThis.tailwind.config;
       cursor: not-allowed;
       pointer-events: none;
     }
-    /* Keep a single native browser select arrow by clearing @tailwindcss/forms' duplicate SVG chevron. */
-    select {
+    /* Keep a single native browser select arrow by clearing @tailwindcss/forms' duplicate SVG chevron,
+       prevent multi-line wrapping, and eliminate the 4px inline baseline descender strut. */
+    select:not([multiple]) {
       -webkit-appearance: menulist !important;
       -moz-appearance: menulist !important;
       appearance: auto !important;
       background-image: none !important;
       padding-right: 0.5rem !important;
+      vertical-align: top;
+      box-sizing: border-box;
+      white-space: nowrap !important;
+      text-wrap: nowrap !important;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      min-width: 0;
+      max-width: 100%;
     }
     select.dispatch-select {
-      min-width: 15rem;
+      min-width: 13rem;
       max-width: min(22rem, 100%);
-      padding: 0.35rem 0.5rem !important;
-      line-height: 1.35;
+      height: 2.25rem;
+      padding: 0.5rem 0.5rem !important;
+      line-height: 1.125rem;
     }
     [hidden] { display: none !important; }
   </style>
@@ -200,30 +210,34 @@ if (typeof module !== 'undefined') module.exports = globalThis.tailwind.config;
 
   <header class="sticky top-0 z-30 h-14 bg-light-surface-container-lowest border-b border-light-outline-variant px-gutter-md lg:px-gutter-lg flex items-center justify-between gap-gutter-md">
     <div class="flex items-center gap-gutter-md min-w-0">
-      <button id="mobile-drawer-toggle" type="button" aria-label="展开设备列表" class="lg:hidden inline-flex items-center justify-center w-9 h-9 rounded-xs bg-light-surface-container-lowest text-light-on-surface border border-light-outline-variant hover:bg-light-surface-container-low">
+      <button id="mobile-drawer-toggle" type="button" aria-label="展开设备列表" class="lg:hidden inline-flex items-center justify-center w-9 h-9 shrink-0 rounded-xs bg-light-surface-container-lowest text-light-on-surface border border-light-outline-variant hover:bg-light-surface-container-low">
         <span class="material-symbols-outlined text-title-lg" aria-hidden="true">menu</span>
       </button>
-      <div class="flex items-center gap-gutter-sm min-w-0">
+      <div class="flex items-center gap-gutter-sm shrink-0">
         <div class="w-7 h-7 rounded-xs bg-light-primary text-light-on-primary flex items-center justify-center shrink-0">
           <span class="material-symbols-outlined text-title-md" aria-hidden="true">videocam</span>
         </div>
         <span class="font-headline text-title-md text-light-on-surface whitespace-nowrap">NE301 云端管理服务</span>
       </div>
-      <div id="header-mqtt-chip" class="hidden md:flex items-center gap-gutter-sm pl-gutter-md border-l border-light-outline-variant min-w-0">
+      <div id="header-mqtt-chip" class="hidden lg:flex items-center gap-gutter-sm pl-gutter-md border-l border-light-outline-variant min-w-0">
         <span id="header-mqtt-dot" class="inline-block w-2 h-2 rounded-full bg-light-error shrink-0" role="status" aria-hidden="true"></span>
-        <span id="header-mqtt-label" class="font-body text-body-sm text-light-on-surface-variant whitespace-nowrap">MQTT …</span>
-        <span id="header-broker" class="font-mono text-mono-sm text-light-on-surface bg-light-surface-container-low px-gutter-sm py-gutter-xs rounded-xs border border-light-outline-variant truncate max-w-[200px]"></span>
+        <span id="header-mqtt-label" class="font-body text-body-sm text-light-on-surface-variant whitespace-nowrap shrink-0">MQTT …</span>
+        <span id="header-broker" class="hidden xl:inline-block font-mono text-mono-sm text-light-on-surface bg-light-surface-container-low px-gutter-sm py-gutter-xs rounded-xs border border-light-outline-variant truncate max-w-[180px]"></span>
       </div>
     </div>
     <div class="flex items-center gap-gutter-sm shrink-0">
-      <div id="header-public-chip" class="hidden xl:flex items-center gap-gutter-xs px-gutter-sm py-gutter-xs rounded-xs bg-light-surface-container-low border border-light-outline-variant max-w-md min-w-0" title="设备固件 OTA 下载必须能够访问该公网/局域网地址">
+      <div id="header-public-chip" class="hidden 2xl:flex items-center gap-gutter-xs px-gutter-sm py-gutter-xs rounded-xs bg-light-surface-container-low border border-light-outline-variant max-w-md min-w-0" title="设备固件 OTA 下载必须能够访问该公网/局域网地址">
         <span class="material-symbols-outlined text-body-md text-light-secondary shrink-0" aria-hidden="true">link</span>
         <span class="font-label text-label-sm text-light-on-surface-variant shrink-0">PUBLIC_BASE_URL:</span>
         <span id="header-public-url" class="font-mono text-mono-sm text-light-on-surface tabular-nums truncate"></span>
       </div>
-      <button type="button" id="btn-add-device" class="inline-flex items-center justify-center gap-gutter-sm h-9 px-gutter-md rounded-xs bg-light-primary text-light-on-primary border border-light-primary hover:bg-light-primary-container transition-colors duration-state-change">
+      <button type="button" id="btn-http-ota-center" aria-label="HTTP OTA 中心" class="inline-flex items-center justify-center gap-gutter-xs h-9 px-gutter-sm sm:px-gutter-md rounded-xs bg-light-surface-container-lowest text-light-primary border border-light-outline-variant hover:bg-light-surface-container-low transition-colors duration-state-change" title="独立 HTTP/HTTPS OTA 版本管理 (CT-OTA/1)">
+        <span class="material-symbols-outlined text-title-md" aria-hidden="true">system_update_alt</span>
+        <span class="hidden sm:inline font-label text-label-md whitespace-nowrap">HTTP OTA 中心</span>
+      </button>
+      <button type="button" id="btn-add-device" aria-label="添加设备" class="inline-flex items-center justify-center gap-gutter-sm h-9 px-gutter-sm sm:px-gutter-md rounded-xs bg-light-primary text-light-on-primary border border-light-primary hover:bg-light-primary-container transition-colors duration-state-change">
         <span class="material-symbols-outlined text-title-md" aria-hidden="true">add</span>
-        <span class="font-label text-label-lg whitespace-nowrap">添加设备</span>
+        <span class="hidden sm:inline font-label text-label-lg whitespace-nowrap">添加设备</span>
       </button>
       <button type="button" id="btn-settings" aria-label="系统与 Broker 设置" title="系统与 Broker 设置" class="inline-flex items-center justify-center w-9 h-9 rounded-xs bg-light-surface-container-lowest text-light-on-surface-variant border border-light-outline-variant hover:bg-light-surface-container-low hover:text-light-on-surface transition-colors duration-state-change">
         <span class="material-symbols-outlined text-title-lg" aria-hidden="true">settings</span>
@@ -266,6 +280,7 @@ if (typeof module !== 'undefined') module.exports = globalThis.tailwind.config;
         <section id="workspace-device-header" class="bg-light-surface-container-lowest border border-light-outline-variant rounded-sm p-gutter-md lg:p-gutter-lg flex flex-col gap-gutter-md"></section>
         <div id="workspace-tab-panels"></div>
       </div>
+      <div id="http-ota-workspace" class="hidden max-w-7xl mx-auto flex flex-col gap-gutter-lg"></div>
     </main>
   </div>
 
@@ -374,6 +389,7 @@ if (typeof module !== 'undefined') module.exports = globalThis.tailwind.config;
 
   <div id="feedback-banner" class="fixed top-16 left-1/2 -translate-x-1/2 z-[60] w-[min(40rem,calc(100vw-2rem))] hidden" data-variant="success" role="status" aria-live="polite"></div>
 
-  <script src="/static/app.js?v=11" defer></script>
+  <script src="/static/app.js?v=16" defer></script>
+  <script src="/static/http_ota_ui.js?v=7" defer></script>
 </body>
 </html>
